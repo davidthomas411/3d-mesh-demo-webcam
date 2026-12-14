@@ -1044,6 +1044,8 @@
         '<span>Scale skeleton to the body (off: atlas size)</span></label>' +
         '<label class="anaRow"><input id="anaPredict" type="checkbox" checked>' +
         '<span>Predict between updates (low latency)</span></label>' +
+        '<label class="anaRow"><input id="anaDepthUse" type="checkbox" checked>' +
+        '<span>Use the depth camera (off: picture only) <output id="anaDepthUseStatus"></output></span></label>' +
         '<label class="anaRow"><input id="anaCloud" type="checkbox">' +
         '<span>Depth point cloud (Femto Bolt) <output id="anaCloudStatus"></output></span></label>' +
         '<label class="anaRow"><input id="anaCloudPerson" type="checkbox">' +
@@ -1052,6 +1054,8 @@
         '<span>Body and skeleton only where the depth camera has data <output id="anaDepthClipStatus"></output></span></label>' +
         '<label class="anaRow"><input id="anaFuse" type="checkbox">' +
         '<span>Fit the mesh to the depth (low latency) <output id="anaFuseStatus"></output></span></label>' +
+        '<label class="anaRow"><input id="anaSurface" type="checkbox" checked>' +
+        '<span>Draw the skin onto the measured depth (off: the model\'s own skin)</span></label>' +
         '<label class="anaRow"><input id="anaZoomTrack" type="checkbox"><span>Zoom to region</span></label>' +
         '<label class="anaRow"><input id="anaXray" type="checkbox" checked>' +
         '<span>Live DRR X-ray</span></label>' +
@@ -1253,9 +1257,9 @@
       document.querySelector("#anaCloudPerson").addEventListener("change", (e) => { cloudPersonOnly = e.target.checked; });
       document.querySelector("#anaDepthClip").addEventListener("change", (e) => setDepthClip(e.target.checked));
       if (new URLSearchParams(window.location.search).get("video")) {      // a recorded sweep sees only part of the body: on from the start
-        document.querySelector("#anaDepthClip").checked = true; setTimeout(() => setDepthClip(true), 0);
+        document.querySelector("#anaDepthClip").checked = true; setTimeout(() => { if (depthUse && depthAllowed) setDepthClip(true); }, 0);
       }
-      if (boltCamera && depthAllowed) {
+      if (boltCamera && depthAllowed && depthUse) {
         // The webcam is the Femto Bolt: the depth fit is what this set-up is for, so it starts switched on. If the depth
         // camera cannot be opened the server says why and the model's own mesh is shown, as without it.
         depthFuse = true;
@@ -1267,6 +1271,9 @@
         if (!depthFuse) { depthScale = 1; fitStats.n = 0; fitStats.last = 0; document.querySelector("#anaFuseStatus").textContent = ""; }
         sendDepthConfig();
       });
+      document.querySelector("#anaSurface").checked = skinOnDepth;
+      document.querySelector("#anaSurface").addEventListener("change", (e) => { skinOnDepth = e.target.checked; store("skinOnDepth", skinOnDepth); });
+      document.querySelector("#anaDepthUse").addEventListener("change", (e) => { store("depthUse", e.target.checked); setDepthUse(e.target.checked, true); });
       applyDepthAllowed();
       placeControls(panel);
     }
@@ -1284,24 +1291,41 @@
     // The server can run with the depth camera switched off altogether (USE_DEPTH=0; /topology says so). Then nothing here asks
     // for depth: no point cloud, no clipping to the depth data, no depth fit, and their options are greyed out.
     let depthAllowed = true;
+    // The two choices of the gear menu, kept between visits: use the depth camera at all, and draw the skin onto the depth.
+    const stored = (key, fallback) => { try { const v = localStorage.getItem(key); return v === null ? fallback : v === "1"; } catch (e) { return fallback; } };
+    const store = (key, on) => { try { localStorage.setItem(key, on ? "1" : "0"); } catch (e) { /* not kept */ } };
+    let depthUse = stored("depthUse", true), skinOnDepth = stored("skinOnDepth", true);
+    const DEPTH_OPTIONS = ["anaCloud", "anaCloudPerson", "anaDepthClip", "anaFuse", "anaSurface"];
+
+    function setDepthUse(on, byUser) {
+      depthUse = on && depthAllowed;
+      const fuse = document.querySelector("#anaFuse");
+      if (!depthUse) {
+        depthFuse = false; depthScale = 1; cloudPersonOnly = false;
+        setCloud(false); setDepthClip(false);
+        fitStats.n = 0; fitStats.last = 0;
+        for (const id of ["anaCloud", "anaCloudPerson", "anaDepthClip", "anaFuse"]) { const el = document.querySelector("#" + id); if (el) el.checked = false; }
+        for (const id of ["anaCloudStatus", "anaDepthClipStatus", "anaFuseStatus"]) { const el = document.querySelector("#" + id); if (el) el.textContent = ""; }
+      } else if (boltCamera && fuse) {
+        depthFuse = true; fuse.checked = true;                   // as when the page starts with the Bolt
+      }
+      for (const id of DEPTH_OPTIONS) { const el = document.querySelector("#" + id); if (el) el.disabled = !depthUse; }
+      sendDepthConfig();
+      // The server drops the Bolt's factory intrinsics with the depth; the focal length is then calibrated from the picture.
+      if (byUser && !depthUse && boltCamera && streamSocket && streamSocket.readyState === WebSocket.OPEN) recalibrateButton.onclick();
+    }
 
     function applyDepthAllowed() {
-      if (depthAllowed) return;
-      depthFuse = false; depthScale = 1;
-      setCloud(false); setDepthClip(false);
-      for (const id of ["anaCloud", "anaCloudPerson", "anaDepthClip", "anaFuse"]) {
-        const el = document.querySelector("#" + id);
-        if (el) { el.checked = false; el.disabled = true; }
-      }
-      cloudPersonOnly = false;
-      const note = document.querySelector("#anaCloudStatus");
-      if (note) note.textContent = "off: the server runs with USE_DEPTH=0";
-      sendDepthConfig();
+      const use = document.querySelector("#anaDepthUse");
+      if (use) { use.checked = depthUse && depthAllowed; use.disabled = !depthAllowed; }
+      const note = document.querySelector("#anaDepthUseStatus");
+      if (note) note.textContent = depthAllowed ? "" : "off: the server runs with USE_DEPTH=0";
+      if (!depthAllowed || !depthUse) setDepthUse(false, false);
     }
 
     function sendDepthConfig() {
       if (streamSocket && streamSocket.readyState === WebSocket.OPEN) {
-        streamSocket.send(JSON.stringify({ type: "config", action: "set_depth", fusion: depthFuse, bolt: boltCamera }));
+        streamSocket.send(JSON.stringify({ type: "config", action: "set_depth", fusion: depthFuse && depthUse, bolt: boltCamera && depthUse }));
       }
     }
 
@@ -1326,7 +1350,7 @@
       const placed = received.subarray(0, nV);
       // The skin that is drawn is the placed mesh with each vertex slid along its camera ray onto the measured surface.
       let vertices = placed;
-      if (nU === 18439) {
+      if (nU === 18439 && skinOnDepth) {
         const u = received.subarray(nV + nJ, nV + nJ + nU), t = m.pred_cam_t;
         vertices = new Float32Array(nV);
         for (let i = 0, k = 0; i < 18439; i++, k += 3) {
@@ -1714,7 +1738,7 @@
         window.location.search = q.toString();
       });
       addMenu(document.getElementById("mesh"), "3-D view and anatomy", [
-        row("anaEnable"), row("anaSkeleton"), row("anaSkin"), row("anaOpacity"), row("anaCloud"), row("anaCloudPerson"), row("anaDepthClip"), row("anaFuse"), row("anaXray"), row("anaCt"),
+        row("anaEnable"), row("anaSkeleton"), row("anaSkin"), row("anaOpacity"), row("anaDepthUse"), row("anaCloud"), row("anaCloudPerson"), row("anaDepthClip"), row("anaFuse"), row("anaSurface"), row("anaXray"), row("anaCt"),
         row("anaJaw"), row("anaJoints"), row("anaScale"), row("anaPredict"), notes[0], groups, notes[1],
       ], "left");
       panel.style.display = "none";

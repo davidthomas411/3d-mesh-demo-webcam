@@ -377,6 +377,10 @@ frame's, and start afresh when the model delivers a new mesh. The model's own me
 When a frame cannot be fitted (the body left the depth image, or came nearer than the depth mode's half metre), the last
 placement that fitted stands in for up to 45 frames, so the mesh does not jump back to the model's own, wrong, distance.
 
+Two boxes in the 3-D view's gear menu do the same from the page, and the browser keeps the choice between visits. "Use the
+depth camera" off: no point cloud, no depth fit, focal length calibrated from the picture. "Draw the skin onto the measured
+depth" off: the fitted mesh keeps its place from the depth and shows the model's own skin.
+
 All depth use can be switched off with `USE_DEPTH=0` in the environment (`set USE_DEPTH=0` in the launcher). The server then
 never opens the depth camera: no point cloud, no depth fit, no factory intrinsics. The page greys out its depth options and
 shows the picture-only mesh, as with an ordinary webcam, even when the webcam is the Bolt.
