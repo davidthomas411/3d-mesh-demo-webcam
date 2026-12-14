@@ -1255,7 +1255,7 @@
       if (new URLSearchParams(window.location.search).get("video")) {      // a recorded sweep sees only part of the body: on from the start
         document.querySelector("#anaDepthClip").checked = true; setTimeout(() => setDepthClip(true), 0);
       }
-      if (boltCamera) {
+      if (boltCamera && depthAllowed) {
         // The webcam is the Femto Bolt: the depth fit is what this set-up is for, so it starts switched on. If the depth
         // camera cannot be opened the server says why and the model's own mesh is shown, as without it.
         depthFuse = true;
@@ -1267,6 +1267,7 @@
         if (!depthFuse) { depthScale = 1; fitStats.n = 0; fitStats.last = 0; document.querySelector("#anaFuseStatus").textContent = ""; }
         sendDepthConfig();
       });
+      applyDepthAllowed();
       placeControls(panel);
     }
 
@@ -1280,6 +1281,23 @@
     // Depth fusion (server: depth/live.py). The server measures ONE number, how much bigger and farther the body really is than
     // the picture alone suggested; the mesh is scaled about the camera by it. Only meaningful when the webcam is the Bolt.
     let boltCamera = false, depthFuse = false, depthScale = 1;
+    // The server can run with the depth camera switched off altogether (USE_DEPTH=0; /topology says so). Then nothing here asks
+    // for depth: no point cloud, no clipping to the depth data, no depth fit, and their options are greyed out.
+    let depthAllowed = true;
+
+    function applyDepthAllowed() {
+      if (depthAllowed) return;
+      depthFuse = false; depthScale = 1;
+      setCloud(false); setDepthClip(false);
+      for (const id of ["anaCloud", "anaCloudPerson", "anaDepthClip", "anaFuse"]) {
+        const el = document.querySelector("#" + id);
+        if (el) { el.checked = false; el.disabled = true; }
+      }
+      cloudPersonOnly = false;
+      const note = document.querySelector("#anaCloudStatus");
+      if (note) note.textContent = "off: the server runs with USE_DEPTH=0";
+      sendDepthConfig();
+    }
 
     function sendDepthConfig() {
       if (streamSocket && streamSocket.readyState === WebSocket.OPEN) {
@@ -2055,6 +2073,8 @@
       if (!topology.ready) {
         throw new Error("Estimator is not ready");
       }
+      depthAllowed = topology.depth !== false;
+      applyDepthAllowed();
 
       const geometry = new THREE.BufferGeometry();
 

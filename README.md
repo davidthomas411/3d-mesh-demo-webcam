@@ -377,6 +377,10 @@ frame's, and start afresh when the model delivers a new mesh. The model's own me
 When a frame cannot be fitted (the body left the depth image, or came nearer than the depth mode's half metre), the last
 placement that fitted stands in for up to 45 frames, so the mesh does not jump back to the model's own, wrong, distance.
 
+All depth use can be switched off with `USE_DEPTH=0` in the environment (`set USE_DEPTH=0` in the launcher). The server then
+never opens the depth camera: no point cloud, no depth fit, no factory intrinsics. The page greys out its depth options and
+shows the picture-only mesh, as with an ordinary webcam, even when the webcam is the Bolt.
+
 The surface stage can be left out with `FIT_SURFACE=0` in the environment (`set FIT_SURFACE=0` in the launcher). The mesh is
 then placed by the depth and keeps the model's own skin. Use it when the skin drawn onto the depth looks dented, which
 happens where the model's shape is not the person's (the face) and at the edge of the depth data (hair).

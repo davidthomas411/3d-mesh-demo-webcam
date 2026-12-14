@@ -24,6 +24,10 @@ YOLO_PATH = os.environ.get("YOLO_PATH", "checkpoints/yolo/yolo11m-pose.pt")
 TRACK_BOX = os.environ.get("TRACK_BOX", "0") == "1"
 DETECT_EVERY = int(os.environ.get("DETECT_EVERY", "30"))
 QUIET = os.environ.get("QUIET", "0") == "1"
+# USE_DEPTH=0: the depth camera is never opened. No point cloud, no depth fit, no factory intrinsics: the picture alone, as with
+# an ordinary webcam, even when the webcam is a Femto Bolt. The page greys out its depth options.
+USE_DEPTH = os.environ.get("USE_DEPTH", "1") == "1"
+DEPTH_OFF_REASON = "depth is switched off (USE_DEPTH=0)"
 
 if QUIET:
     # upstream empties the CUDA cache on every frame; with one model and fixed shapes that only costs time
@@ -437,7 +441,7 @@ def inference_worker():
                 # for working on the mesh's placement offline (tools/analyse_depth_recording.py).
                 try:
                     cam = active_cam_intrinsics
-                    dframe = get_cloud().get()
+                    dframe = get_cloud().get() if USE_DEPTH else None
                     recording["frames"].append({
                         "jpeg": bytes(jpeg_bytes), "verts": vertices.astype(np.float32),
                         "cam_t": to_numpy(outputs[0]["pred_cam_t"]).reshape(-1).astype(np.float32),
@@ -635,6 +639,7 @@ def topology():
 
     return jsonify({
         "ready": True,
+        "depth": USE_DEPTH,
         "vertex_count": 18439,
         "faces": faces.reshape(-1).tolist(),
     })
@@ -722,6 +727,7 @@ def status():
             "inference_seconds": last_inference_seconds,
             "error": last_error,
             "img_size": MODEL_IMG_SIZE,
+            "use_depth": USE_DEPTH,
             "track_box": TRACK_BOX,
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         })
@@ -778,6 +784,8 @@ def cloud():
     """Latest Femto Bolt depth image: uint16 millimetres, little-endian, row by row (depth/cloud.py). 204 while there is nothing
     newer than ?after=SEQ, 503 with the reason when the camera or its SDK is not available. Capture runs only while this is
     polled. The page turns it into points with /cloud/calibration and /cloud/rays."""
+    if not USE_DEPTH:
+        return jsonify({"error": DEPTH_OFF_REASON}), 503
     src = get_cloud()
     if request.args.get("media") and hasattr(src, "seek"):     # a replay: the page says where its video is, every time it asks
         try:
@@ -834,7 +842,8 @@ def record():
     n = request.args.get("frames")
     if n is not None and recording["left"] == 0:
         name = "".join(ch for ch in request.args.get("name", time.strftime("rec_%Y%m%d_%H%M%S")) if ch.isalnum() or ch in "_-")
-        get_cloud().get()                                      # depth camera on
+        if USE_DEPTH:
+            get_cloud().get()                                  # depth camera on
         recording.update(left=max(1, min(int(n), 600)), frames=[], error=None, saved=None,
                          path=os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "recordings", name + ".npz")))
     return jsonify({k: recording[k] for k in ("left", "path", "error", "saved")} | {"captured": len(recording["frames"])})
@@ -843,6 +852,8 @@ def record():
 @app.get("/cloud/calibration")
 def cloud_calibration():
     """Depth image size, depth-to-colour extrinsics (R row-major, t in mm) and colour intrinsics as fractions of the picture."""
+    if not USE_DEPTH:
+        return jsonify({"error": DEPTH_OFF_REASON}), 503
     get_cloud().get()
     if cloud_source.error:
         return jsonify({"error": cloud_source.error}), 503
@@ -961,8 +972,8 @@ def stream_socket(ws):
                         calibration["fixed_when_ready"] = False
 
                     elif action == "set_depth":
-                        calibration["depth_fusion"] = bool(metadata.get("fusion"))
-                        bolt = bool(metadata.get("bolt"))
+                        calibration["depth_fusion"] = USE_DEPTH and bool(metadata.get("fusion"))
+                        bolt = USE_DEPTH and bool(metadata.get("bolt"))
                         if not bolt and calibration.get("factory"):
                             calibration["cam"] = None; calibration["history"].clear(); calibration["factory"] = False
                         calibration["bolt"] = bolt
