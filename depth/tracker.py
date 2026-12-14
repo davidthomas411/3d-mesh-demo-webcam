@@ -40,6 +40,9 @@ class FitState:
 # model's pose is what works, its distance is what is wrong). "kinematic": joint angles, pulled towards the model's pose.
 # "parts": each part on its own (not robust). Set FIT_POSE to try another.
 FIT_POSE = os.environ.get("FIT_POSE", "rigid")
+# The surface stage draws the skin onto the measured depth, vertex by vertex. Where the model's shape is not the person's
+# (the face) that dents the mesh. FIT_SURFACE=0 leaves it out: the mesh is placed by the depth and keeps the model's own skin.
+FIT_SURFACE = os.environ.get("FIT_SURFACE", "1") == "1"
 
 
 def moved_model(model, motion):
@@ -62,10 +65,10 @@ def fit_one(state, body, model, frame, refit_every=10 ** 9, hold_frames=45):
         # surface offsets worked out for the last one do not belong to it. They start afresh on this frame and are averaged
         # over the frames that use this mesh.
         state.track["u"] = None; state.track["mesh_id"] = model["mesh_id"]
-    X, Mn, info = body.fit(V, frame, init=state.M, pose_iters=1 if state.M is not None else 2, track=state.track, pose=FIT_POSE)
+    X, Mn, info = body.fit(V, frame, init=state.M, pose_iters=1 if state.M is not None else 2, track=state.track, pose=FIT_POSE, surface=FIT_SURFACE)
     if Mn is None and state.M is not None:                       # tracking lost: once more from scratch on this frame
         state.track = {"mesh_id": model["mesh_id"]}
-        X, Mn, info = body.fit(V, frame, init=None, pose_iters=2, track=state.track, pose=FIT_POSE)
+        X, Mn, info = body.fit(V, frame, init=None, pose_iters=2, track=state.track, pose=FIT_POSE, surface=FIT_SURFACE)
     state.M = Mn
     state.n += 1
     if Mn is None:
