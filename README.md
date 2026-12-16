@@ -24,7 +24,8 @@ The interface provides:
 - Current, median, and P90 latency measurements
 
 The `local-anatomy` branch adds anatomy inside the body mesh: a skeleton (SKEL or CT-atlas bones), organs, a simulated X-ray (DRR),
-a CT slice and reference tracking with shifts. Set-up on a new PC is in [INSTALL.md](INSTALL.md).
+a CT slice and reference tracking with shifts. Set-up on a new PC is in [INSTALL.md](INSTALL.md). On Windows, `run_demo.cmd` starts
+the webcam-only demo (no depth camera) with pre-flight checks and opens the page when the model is loaded.
 
 ## Pipeline at a glance
 

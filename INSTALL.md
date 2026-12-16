@@ -160,6 +160,13 @@ run_local.cmd
 Wait for `ESTIMATOR_READY`, then open http://127.0.0.1:8097 in Chrome and press "Start webcam and inference". The camera only
 works on `localhost` / `127.0.0.1` (or https), not on the PC's network address.
 
+**Webcam-only demo (no Femto Bolt, no point cloud):** `run_demo.cmd` does the same with pre-flight checks. It stops with a clear
+message if the environment, the checkpoints or the port are not right, notes which optional files are missing (SKEL, real CT),
+warns when Windows has too little free system commit to load the model (the cause of a `CUDA out of memory` while the GPU is
+mostly empty), uses the TensorRT engine only if it has been built, and opens the page by itself once the model is loaded.
+`run_demo.cmd --check` prints the checks and stops. The depth options in the 3-D view's gear menu stay off with an ordinary
+webcam; if a Femto Bolt is plugged in, the page prefers its colour camera, so unplug it for a plain-webcam demo.
+
 Check: the status line should show inference around 110-150 ms on an RTX 4060; the 3-D view's gear menu should offer
 "SKEL (learned, whole skeleton)" under Skeleton. If it only offers the CT atlas bones, the `skel.*` files are not where the page
 looks for them (section 5a).
