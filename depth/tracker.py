@@ -40,6 +40,17 @@ class FitState:
 # model's pose is what works, its distance is what is wrong). "kinematic": joint angles, pulled towards the model's pose.
 # "parts": each part on its own (not robust). Set FIT_POSE to try another.
 FIT_POSE = os.environ.get("FIT_POSE", "rigid")
+FIT_SURFACE = os.environ.get("FIT_SURFACE", "1") == "1"
+
+
+def moved_model(model, motion):
+    """The model's mesh carried by a 4 x 4 rigid motion (mm): the same body seen from where the camera has moved to."""
+    if motion is None:
+        return model
+    Rm, tm = motion[:3, :3], motion[:3, 3]
+    return dict(model, verts=model["verts"] @ Rm.T + tm, cam_t_mm=Rm @ model["cam_t_mm"] + tm,
+                jpos=None if model.get("jpos") is None else model["jpos"] @ Rm.T + tm,
+                jrot=None if model.get("jrot") is None else Rm @ model["jrot"])
 
 
 def fit_one(state, body, model, frame, refit_every=10 ** 9, hold_frames=45):
@@ -52,10 +63,10 @@ def fit_one(state, body, model, frame, refit_every=10 ** 9, hold_frames=45):
         # surface offsets worked out for the last one do not belong to it. They start afresh on this frame and are averaged
         # over the frames that use this mesh.
         state.track["u"] = None; state.track["mesh_id"] = model["mesh_id"]
-    X, Mn, info = body.fit(V, frame, init=state.M, pose_iters=1 if state.M is not None else 2, track=state.track, pose=FIT_POSE)
+    X, Mn, info = body.fit(V, frame, init=state.M, pose_iters=1 if state.M is not None else 2, track=state.track, pose=FIT_POSE, surface=FIT_SURFACE)
     if Mn is None and state.M is not None:                       # tracking lost: once more from scratch on this frame
         state.track = {"mesh_id": model["mesh_id"]}
-        X, Mn, info = body.fit(V, frame, init=None, pose_iters=2, track=state.track, pose=FIT_POSE)
+        X, Mn, info = body.fit(V, frame, init=None, pose_iters=2, track=state.track, pose=FIT_POSE, surface=FIT_SURFACE)
     state.M = Mn
     state.n += 1
     if Mn is None:
@@ -64,6 +75,7 @@ def fit_one(state, body, model, frame, refit_every=10 ** 9, hold_frames=45):
         # model's newest pose, without the skin layer.
         if state.M_good is None or state.held >= hold_frames:
             state.M_good = None
+            state.fail = info.get("reason") or "no fit"
             return None
         state.held += 1
         Mn, held = state.M_good, True
@@ -96,7 +108,8 @@ class LiveFit:
         self.result = None            # newest fitted result (dict)
         self.thread = None
         self.wanted_until = 0.0
-        self.stats = {"fits": 0, "fit_ms": 0.0, "process": False}
+        self.stats = {"fits": 0, "fit_ms": 0.0, "process": False, "no_model": 0, "model_too_old": 0, "failed": 0, "no_answer": 0,
+                      "last_failure": None, "model_age_s": None, "camera_motion": False, "loop_starts": 0}
         # body_args: (faces, joint_names, w_joint, w_vert, w), what a BodyFit is made from, for the fit process
         self.body_args = body_args
         self.use_process = (os.environ.get("FIT_PROCESS", "1") == "1") if process is None else process
@@ -109,10 +122,17 @@ class LiveFit:
             self.model = {"owner": owner, "verts": np.asarray(verts_cam_mm, np.float64), "jpos": jpos_cam_mm, "jrot": jrot,
                           "t": time.time(), "mesh_id": mesh_id, "extra": extra,
                           "cam_t_mm": np.asarray(extra.get("cam_t_mm", np.zeros(3)), np.float64)}
-        self.wanted_until = time.time() + 2.0
+        self.wanted_until = time.time() + 30.0
         if self.thread is None or not self.thread.is_alive():
             self.thread = threading.Thread(target=self._run, name="live-fit", daemon=True)
             self.thread.start()
+
+    def stop_owner(self, owner=None):
+        """Immediately stop background fitting for `owner` (or any owner if None) when a client stops or leaves."""
+        with self.lock:
+            if owner is None or (self.model is not None and self.model.get("owner") == owner):
+                self.model = None
+                self.wanted_until = 0.0
 
     def active(self, owner, within_s=0.6):
         r = self.result
@@ -170,6 +190,7 @@ class LiveFit:
     # ---- the loop
     def _run(self):
         last_seq, fid, state, sent_mesh = -1, 0, FitState(), None
+        self.stats["loop_starts"] += 1
         try:
             while time.time() < self.wanted_until:
                 item = self.cloud.get()
@@ -179,11 +200,19 @@ class LiveFit:
                     continue
                 with self.lock:
                     model = self.model
-                if model is None or time.time() - model["t"] > self.max_model_age_s:
+                motion = None
+                if model is not None and hasattr(self.cloud, "camera_motion"):
+                    m_from, m_to = model["extra"].get("media_time"), getattr(self.cloud, "seq_media", {}).get(item[0])
+                    if m_from is not None and m_to is not None:
+                        motion = self.cloud.camera_motion(m_from, m_to)
+                self.stats["camera_motion"] = motion is not None
+                self.stats["model_age_s"] = None if model is None else round(time.time() - model["t"], 2)
+                if model is None or time.time() - model["t"] > (4.0 if motion is not None else self.max_model_age_s):
+                    self.stats["no_model" if model is None else "model_too_old"] += 1
                     state = FitState(); sent_mesh = None
                     if self.conn is not None:
                         self.conn.send(("reset",))
-                    time.sleep(0.005)
+                    time.sleep(0.03)
                     continue
                 last_seq = item[0]
                 t_depth = item[2] if len(item) > 2 else time.time()
@@ -196,7 +225,7 @@ class LiveFit:
                         if key != sent_mesh:
                             self.conn.send(("model", {k: model[k] for k in ("owner", "mesh_id", "verts", "jpos", "jrot", "cam_t_mm")}))
                             sent_mesh = key
-                        self.conn.send(("depth", item[1]))
+                        self.conn.send(("depth", item[1], motion))
                         out = self.conn.recv() if self.conn.poll(2.0) else None
                     except Exception as exc:                     # the process died: carry on in this one
                         print(f"FIT_PROCESS lost ({type(exc).__name__}: {exc}); fitting in the server process", flush=True)
@@ -205,8 +234,14 @@ class LiveFit:
                 else:
                     depth = np.frombuffer(item[1], np.uint16).reshape(cal["h"], cal["w"])
                     frame = DepthFrame(depth, self.cloud.rays, cal["R"], cal["t"], cal["kd"], cal["dist"])
-                    out = fit_one(state, self.fit, model, frame, self.refit_every)
+                    out = fit_one(state, self.fit, moved_model(model, motion), frame, self.refit_every)
+                if isinstance(out, dict) and "_fail" in out:
+                    self.stats["last_failure"] = out["_fail"]; out = None
+                elif out is None:
+                    self.stats["last_failure"] = getattr(state, "fail", None) if self.conn is None else "no answer from the fit process in 2 s"
+                    self.stats["no_answer"] += self.conn is not None
                 if out is None:
+                    self.stats["failed"] += 1
                     with self.cond:
                         self.result = None
                     continue

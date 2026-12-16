@@ -146,6 +146,7 @@ def calibration_for(owner):
             "mode": "fixed",           # "fixed": use cam when available; "dynamic": estimate every frame
             "frames": FOCAL_CALIBRATION_FRAMES,
             "fixed_when_ready": False,  # set by "recalibrate": go back to fixed as soon as the median is in
+            "replay": False,           # true while this client is streaming a recorded Bolt session
         }
     return state
 
@@ -315,7 +316,8 @@ def inference_worker():
                 last_calibration_owner = item_owner
                 if calibration.get("bolt") and not calibration.get("factory"):
                     # the webcam is the Femto Bolt's colour camera: its factory intrinsics, not an estimate from the picture
-                    k = cloud_source.info.get("colour_k") if cloud_source is not None else None
+                    src = replay_cloud_source if calibration.get("replay") else cloud_source
+                    k = src.info.get("colour_k") if src is not None else None
                     if k:
                         height, width = image_rgb.shape[:2]
                         calibration["cam"] = torch.tensor([[[k[0] * width, 0.0, k[2] * width], [0.0, k[1] * height, k[3] * height],
@@ -485,7 +487,9 @@ def inference_worker():
                     if not calibration.get("bolt"):
                         depth_info = {"ok": False, "reason": "the webcam is not the Femto Bolt's colour camera"}
                     else:
-                        lf = get_live_fit()
+                        is_replay = bool(calibration.get("replay"))
+                        src = get_cloud(replay=is_replay)
+                        lf = get_live_fit(replay=is_replay)
                         cam_t_mm = to_numpy(outputs[0]["pred_cam_t"]).reshape(-1).astype(np.float64) * 1000.0
                         jp = jr = None
                         if joints is not None:
@@ -493,10 +497,11 @@ def inference_worker():
                             jp = joints[:nj * 3].reshape(nj, 3).astype(np.float64) * 1000.0 + cam_t_mm
                             jr = joints[nj * 3:].reshape(nj, 3, 3).astype(np.float64)
                         lf.set_model(item_owner, vertices.astype(np.float64) * 1000.0 + cam_t_mm, jp, jr, mesh_id + 1,
-                                     {"cam_t_mm": cam_t_mm, "focal_length": focal_length, "client_timestamp_ms": client_timestamp_ms})
+                                     {"cam_t_mm": cam_t_mm, "focal_length": focal_length, "client_timestamp_ms": client_timestamp_ms,
+                                      "media_time": picture_media.get(str(client_timestamp_ms))})
                         last = lf.result
                         depth_info = {"ok": lf.active(item_owner), "fit": True, "factory_intrinsics": bool(calibration.get("factory")),
-                                      "reason": None if lf.active(item_owner) else (cloud_source.error or "no fit yet: is the body in the depth image?")}
+                                      "reason": None if lf.active(item_owner) else (src.error or "no fit yet: is the body in the depth image?")}
                         if last is not None:
                             depth_info.update(scale=last["info"].get("scale"), median_mm=last["info"].get("median_mm"))
                 except Exception as exc:  # depth must never take the RGB pipeline down
@@ -568,6 +573,37 @@ def inference_worker():
 @app.get("/")
 def index():
     return send_from_directory(".", "webcam.html")
+
+
+def _discover_gantry_web():
+    env = os.environ.get("GANTRY_WEB")
+    if env:
+        return os.path.abspath(env)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (
+        os.path.join(here, "..", "recordings", "gantry", "web"),
+        r"C:\Users\DT\Documents\Thomas-lab\web-demo-skel\recordings\gantry\web",
+    ):
+        if os.path.isdir(cand):
+            return os.path.abspath(cand)
+    return os.path.abspath(os.path.join(here, "..", "recordings", "gantry", "web"))
+
+
+GANTRY_WEB = _discover_gantry_web()
+REPLAY_NPZ = os.path.abspath(os.environ.get("CLOUD_REPLAY") or os.path.join(GANTRY_WEB, "replay.npz"))
+REPLAY_AVAILABLE = os.path.isfile(REPLAY_NPZ) and os.path.isfile(os.path.join(GANTRY_WEB, "replay.mp4"))
+
+
+@app.get("/gantry")
+def gantry_page():
+    return send_from_directory(".", "gantry.html")
+
+
+@app.get("/gantry-data/<path:name>")
+def gantry_data(name):
+    if not (name in ("index.json", "replay.mp4", "replay.webm", "replay_pose.json") or (name.startswith("f/") and name.endswith(".jpg"))):
+        return Response("Not found", status=404)
+    return send_from_directory(GANTRY_WEB, name)
 
 
 @app.get("/anatomy/<name>")
@@ -696,6 +732,7 @@ def topology():
         "ready": True,
         "depth": USE_DEPTH,
         "depth_sdk": HAS_DEPTH_SDK,
+        "replay_available": REPLAY_AVAILABLE,
         "calibration_frames": FOCAL_CALIBRATION_FRAMES,
         "vertex_count": 18439,
         "faces": faces.reshape(-1).tolist(),
@@ -775,8 +812,10 @@ def focal_stats():
 @app.get("/status")
 def status():
     with state_lock:
+        active_lf = replay_live_fit or live_fit
         return jsonify({
             "estimator_ready": estimator_ready,
+            "fit": None if active_lf is None else {k: (v if not isinstance(v, (np.integer, np.floating, np.bool_)) else v.item()) for k, v in active_lf.stats.items()},
             "received_frames": frame_id,
             "dropped_frames": dropped_frames,
             "mesh_id": mesh_id,
@@ -785,12 +824,14 @@ def status():
             "img_size": MODEL_IMG_SIZE,
             "use_depth": USE_DEPTH,
             "depth_sdk": HAS_DEPTH_SDK,
+            "replay_available": REPLAY_AVAILABLE,
             "track_box": TRACK_BOX,
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         })
 
 
 cloud_source = None
+replay_cloud_source = None
 
 
 class _QuietCloudLog(__import__("logging").Filter):
@@ -802,14 +843,19 @@ class _QuietCloudLog(__import__("logging").Filter):
 __import__("logging").getLogger("werkzeug").addFilter(_QuietCloudLog())
 
 
-def get_cloud():
-    """The depth camera, or a recording standing in for it (CLOUD_REPLAY=path.npz, for testing without the camera)."""
-    global cloud_source
-    if cloud_source is None:
-        replay = os.environ.get("CLOUD_REPLAY")
-        if replay:
+def get_cloud(replay=False):
+    """The depth camera, or a recorded Bolt .npz replay (without touching physical USB depth hardware)."""
+    global cloud_source, replay_cloud_source
+    if replay:
+        if replay_cloud_source is None:
             from depth.cloud import RecordedCloud
-            cloud_source = RecordedCloud(replay)
+            replay_cloud_source = RecordedCloud(REPLAY_NPZ)
+        return replay_cloud_source
+    if cloud_source is None:
+        env_replay = os.environ.get("CLOUD_REPLAY")
+        if env_replay:
+            from depth.cloud import RecordedCloud
+            cloud_source = RecordedCloud(env_replay)
         else:
             from depth.cloud import FemtoCloud
             cloud_source = FemtoCloud()
@@ -817,13 +863,16 @@ def get_cloud():
 
 
 live_fit = None
+replay_live_fit = None
 stream_active = None  # newest active WebSocket client; older tabs are cleanly notified to stop
+picture_media = {}    # client_timestamp_ms -> media_time (s) for recorded replays
 
 
-def get_live_fit():
+def get_live_fit(replay=False):
     """The low-latency path (depth/tracker.py): fits the newest model mesh to every depth frame."""
-    global live_fit
-    if live_fit is None:
+    global live_fit, replay_live_fit
+    target = replay_live_fit if replay else live_fit
+    if target is None:
         import sys as _sys
         _sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
         from bind_mhr_joints import MHR
@@ -831,8 +880,28 @@ def get_live_fit():
         from depth.tracker import LiveFit
         mhr = MHR(os.environ.get("MHR_MODEL", "checkpoints/sam-3d-body-dinov3/assets/mhr_model.pt"))
         args = (np.asarray(faces), list(mhr.m.character_torch.skeleton.joint_names), mhr.w_joint, mhr.w_vert, mhr.w)
-        live_fit = LiveFit(get_cloud(), BodyFit(*args), body_args=args)
-    return live_fit
+        target = LiveFit(get_cloud(replay=replay), BodyFit(*args), body_args=args)
+        if replay:
+            replay_live_fit = target
+        else:
+            live_fit = target
+    return target
+
+
+def _cleanup_owner(owner, drop_cal=False):
+    """Immediately stop any queued frame or background depth fit owned by a stopped/closed tab."""
+    global latest_frame, latest_frame_owner, stream_active
+    with state_lock:
+        if drop_cal:
+            calibrations.pop(owner, None)
+        if latest_frame_owner == owner:
+            latest_frame = None
+            latest_frame_owner = None
+        if stream_active == owner:
+            stream_active = None
+    for lf in (live_fit, replay_live_fit):
+        if lf is not None:
+            lf.stop_owner(owner)
 
 
 @app.get("/cloud")
@@ -840,21 +909,32 @@ def cloud():
     """Latest Femto Bolt depth image: uint16 millimetres, little-endian, row by row (depth/cloud.py). 204 while there is nothing
     newer than ?after=SEQ, 503 with the reason when the camera or its SDK is not available. Capture runs only while this is
     polled. The page turns it into points with /cloud/calibration and /cloud/rays."""
-    if not USE_DEPTH:
+    is_replay = request.args.get("replay") == "1"
+    if not (USE_DEPTH or (is_replay and REPLAY_AVAILABLE)):
         return jsonify({"error": DEPTH_OFF_REASON}), 503
-    item = get_cloud().get()
-    if cloud_source.error:
-        return jsonify({"error": cloud_source.error}), 503
+    src = get_cloud(replay=is_replay)
+    if request.args.get("media") and hasattr(src, "seek"):
+        try:
+            src.seek(float(request.args["media"]))
+        except ValueError:
+            pass
+    item = src.get()
+    if src.error:
+        return jsonify({"error": src.error}), 503
     try:
         after = int(request.args.get("after", "0"))
     except ValueError:
         after = 0
     if item is None or item[0] <= after:
         return Response(status=204)
-    info = cloud_source.status()
+    info = src.status()
     return Response(item[1], mimetype="application/octet-stream", headers={
-        "X-Cloud-Seq": str(item[0]), "X-Cloud-Fps": str(info.get("fps", "")), "X-Cloud-Link": str(info.get("connection", "")),
-        "Cache-Control": "no-store"})
+        "X-Cloud-Seq": str(item[0]),
+        "X-Cloud-Media": str(getattr(src, "seq_media", {}).get(item[0], "")),
+        "X-Cloud-Fps": str(info.get("fps", "")),
+        "X-Cloud-Link": str(info.get("connection", "")),
+        "Cache-Control": "no-store",
+    })
 
 
 recording = {"left": 0, "frames": [], "path": None, "error": None, "saved": None}
@@ -902,22 +982,26 @@ def record():
 @app.get("/cloud/calibration")
 def cloud_calibration():
     """Depth image size, depth-to-colour extrinsics (R row-major, t in mm) and colour intrinsics as fractions of the picture."""
-    if not USE_DEPTH:
+    is_replay = request.args.get("replay") == "1"
+    if not (USE_DEPTH or (is_replay and REPLAY_AVAILABLE)):
         return jsonify({"error": DEPTH_OFF_REASON}), 503
-    get_cloud().get()
-    if cloud_source.error:
-        return jsonify({"error": cloud_source.error}), 503
-    if cloud_source.calibration is None:
+    src = get_cloud(replay=is_replay)
+    src.get()
+    if src.error:
+        return jsonify({"error": src.error}), 503
+    if src.calibration is None:
         return Response(status=204)                           # the camera is still starting
-    return jsonify(cloud_source.calibration)
+    return jsonify(src.calibration)
 
 
 @app.get("/cloud/rays")
 def cloud_rays():
     """For every depth pixel, the direction (x/z, y/z) it looks along: float32 pairs, row by row."""
-    if cloud_source is None or cloud_source.rays is None:
+    is_replay = request.args.get("replay") == "1"
+    src = replay_cloud_source if is_replay else cloud_source
+    if src is None or src.rays is None:
         return Response(status=204)
-    return Response(cloud_source.rays.tobytes(), mimetype="application/octet-stream")
+    return Response(src.rays.tobytes(), mimetype="application/octet-stream")
 
 
 @sock.route("/stream")
@@ -935,16 +1019,20 @@ def stream_socket(ws):
 
     def push_fitted():
         """Sends every fitted mesh of the low-latency path to this connection as it is made."""
-        last_id = 0
+        last_ids = {}
         while not closed.is_set():
-            lf = live_fit
+            with state_lock:
+                cal = calibrations.get(owner)
+                want_replay = bool(cal and cal.get("replay"))
+            lf = replay_live_fit if want_replay else live_fit
             if lf is None:
                 time.sleep(0.05)
                 continue
-            r = lf.wait(last_id, timeout=0.25)
+            r = lf.wait(last_ids.get(id(lf), 0), timeout=0.25)
             if r is None or r["owner"] != owner:
                 continue
-            last_id = r["id"]
+            last_ids[id(lf)] = r["id"]
+            src = replay_cloud_source if want_replay else cloud_source
             payload = r["verts_m"].tobytes()
             nj = 0
             if r["joints"] is not None:
@@ -959,7 +1047,8 @@ def stream_socket(ws):
                     "fitted": True, "mesh_id": r["mesh_id"], "fit_id": r["id"], "pred_cam_t": [float(x) for x in r["cam_t_m"]],
                     "joints": nj, "depth": r["info"], "focal_length": r["extra"].get("focal_length"),
                     "depth_age_ms": (now - r["t_depth"]) * 1000.0, "model_age_ms": (now - r["model_t"]) * 1000.0,
-                    "sent_ms": now * 1000.0}
+                    "sent_ms": now * 1000.0,
+                    "depth_media": getattr(src, "seq_media", {}).get(r.get("depth_seq"))}
             try:
                 with ws_lock:
                     ws.send(json.dumps(meta))
@@ -967,7 +1056,7 @@ def stream_socket(ws):
             except Exception:
                 return
 
-    if USE_DEPTH:
+    if USE_DEPTH or REPLAY_AVAILABLE:
         threading.Thread(target=push_fitted, name="push-fitted", daemon=True).start()
 
     while True:
@@ -978,8 +1067,7 @@ def stream_socket(ws):
 
         if metadata_text is None:
             closed.set()
-            with state_lock:
-                calibrations.pop(owner, None)     # the stream is gone, and so is its camera
+            _cleanup_owner(owner, drop_cal=True)
             break
 
         if stream_active != owner:
@@ -989,8 +1077,7 @@ def stream_socket(ws):
             except Exception:
                 pass
             closed.set()
-            with state_lock:
-                calibrations.pop(owner, None)
+            _cleanup_owner(owner, drop_cal=True)
             break
 
         try:
@@ -1019,15 +1106,19 @@ def stream_socket(ws):
                         calibration["fixed_when_ready"] = False
 
                     elif action == "set_depth":
-                        calibration["depth_fusion"] = USE_DEPTH and bool(metadata.get("fusion"))
-                        bolt = USE_DEPTH and bool(metadata.get("bolt"))
+                        is_replay = bool(metadata.get("replay")) and REPLAY_AVAILABLE
+                        allow_depth = USE_DEPTH or is_replay
+                        calibration["replay"] = is_replay
+                        calibration["depth_fusion"] = allow_depth and bool(metadata.get("fusion"))
+                        bolt = allow_depth and bool(metadata.get("bolt"))
                         if not bolt and calibration.get("factory"):
                             calibration["cam"] = None; calibration["history"].clear(); calibration["factory"] = False
                         calibration["bolt"] = bolt
                         if not calibration["depth_fusion"]:
                             calibration.pop("anchor", None)
-                        if bolt:
-                            get_cloud().get()                    # start the camera, so that its intrinsics are known
+
+                    elif action == "stop":
+                        pass
 
                     elif action == "recalibrate":
                         calibration["history"].clear()
@@ -1059,6 +1150,16 @@ def stream_socket(ws):
                         ),
                     }
 
+                if action == "stop":
+                    _cleanup_owner(owner, drop_cal=False)
+                elif action == "set_depth":
+                    if not calibration["depth_fusion"]:
+                        for lf in (live_fit, replay_live_fit):
+                            if lf is not None:
+                                lf.stop_owner(owner)
+                    if calibration.get("bolt"):
+                        get_cloud(replay=bool(calibration.get("replay"))).get()
+
                 with ws_lock:
                     ws.send(json.dumps(response_config))
                 continue
@@ -1076,6 +1177,15 @@ def stream_socket(ws):
                 metadata.get("capture_timestamp_ms", "")
             )
             encode_ms = str(metadata.get("encode_ms", 0))
+            if metadata.get("media_time") is not None:
+                with state_lock:
+                    want_replay = bool(calibrations.get(owner, {}).get("replay"))
+                rsrc = replay_cloud_source if want_replay else cloud_source
+                if rsrc is not None and hasattr(rsrc, "seek"):
+                    rsrc.seek(metadata["media_time"])
+                picture_media[client_timestamp_ms] = float(metadata["media_time"])
+                while len(picture_media) > 200:
+                    picture_media.pop(next(iter(picture_media)))
 
             with state_lock:
                 frame_id += 1
@@ -1116,8 +1226,7 @@ def stream_socket(ws):
                     except Exception:
                         pass
                     closed.set()
-                    with state_lock:
-                        calibrations.pop(owner, None)
+                    _cleanup_owner(owner, drop_cal=True)
                     break
 
                 if not completed:
@@ -1147,7 +1256,11 @@ def stream_socket(ws):
                 continue
 
             # while the low-latency path is sending fitted meshes for this stream, the model's own mesh is not sent
-            skip_mesh = live_fit is not None and live_fit.active(owner)
+            with state_lock:
+                cal = calibrations.get(owner)
+                want_replay = bool(cal and cal.get("replay"))
+            active_lf = replay_live_fit if want_replay else live_fit
+            skip_mesh = active_lf is not None and active_lf.active(owner)
             reply = json.dumps({
                 "no_person": False,
                 "skip_mesh": skip_mesh,
