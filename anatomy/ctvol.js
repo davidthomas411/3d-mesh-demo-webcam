@@ -16,7 +16,7 @@
 //
 // What it is not: the CT of the person in front of the camera. It is the atlas subject's CT, carried by the body model's motion
 // and scaled per segment. Bones follow the soft-tissue frames here, so the shoulder girdle does not articulate in these views.
-const MAX_FRAMES = 32;
+const MAX_FRAMES = 36;
 const STEPS = 96;
 
 export async function loadCtVolume(jsonUrl, binUrl) {
@@ -57,19 +57,24 @@ export class CtVolumeView {
     if (this.anchor) this.anchor.ctForce = true;         // keep the anchor bone posed even when the bones are hidden
     const levels = new Float32Array(MAX_FRAMES); levels.set(meta.levels_y);
     this.nChain = meta.levels_y.length;                  // pelvis + vertebrae + head
-    const mats = [], vec = () => Array.from({ length: MAX_FRAMES }, () => new THREE.Vector3());
-    for (let i = 0; i < MAX_FRAMES; i++) mats.push(new THREE.Matrix3());
+    const mats = [], matsInv = [], vec = () => Array.from({ length: MAX_FRAMES }, () => new THREE.Vector3());
+    for (let i = 0; i < MAX_FRAMES; i++) { mats.push(new THREE.Matrix3()); matsInv.push(new THREE.Matrix3()); }
     const petOrigin = pet ? pet.meta.origin : meta.origin;
     const petExtent = pet ? pet.meta.shape.map(n => n * pet.meta.voxel) : [1, 1, 1];
+    this.plane = "coronal"; this.slabM = 0; this.invert = false; this.sharp = 0.35;
     this.uniforms = {
       uVol: { value: tex }, uOrigin: { value: new THREE.Vector3(...meta.origin) },
       uExtent: { value: new THREE.Vector3(nx * meta.voxel, ny * meta.voxel, nz * meta.voxel) },
       uPet: { value: petTex }, uPetOrigin: { value: new THREE.Vector3(...petOrigin) }, uPetExtent: { value: new THREE.Vector3(...petExtent) },
       uPetOn: { value: 0 }, uPetGain: { value: pet ? 255 / (pet.meta.suv_scale * (pet.meta.suv_window || 7)) : 1 },   // texture value -> fraction of the SUV window
-      uR: { value: mats }, uC: { value: vec() }, uCp: { value: vec() }, uS: { value: new Float32Array(MAX_FRAMES).fill(1) },
-      uLevels: { value: levels }, uNChain: { value: this.nChain }, uHipY: { value: meta.hip_y }, uCutY: { value: meta.cut_y ?? meta.hip_y + 0.04 }, uLegs: { value: meta.legs ? 1 : 0 }, uHasFrames: { value: 0 },
+      uR: { value: mats }, uRinv: { value: matsInv }, uC: { value: vec() }, uCp: { value: vec() }, uS: { value: new Float32Array(MAX_FRAMES).fill(1) },
+      uLevels: { value: levels }, uNChain: { value: this.nChain }, uArmL: { value: this.nChain }, uArmR: { value: this.nChain + 1 }, uThighL: { value: Math.min(MAX_FRAMES - 2, this.nChain + 2) }, uThighR: { value: Math.min(MAX_FRAMES - 1, this.nChain + 3) },
+      uGirdleL: { value: Math.min(MAX_FRAMES - 2, this.nChain + 4) }, uGirdleR: { value: Math.min(MAX_FRAMES - 1, this.nChain + 5) },
+      uHipY: { value: meta.hip_y }, uCutY: { value: meta.cut_y ?? meta.hip_y + 0.04 }, uLegs: { value: meta.legs ? 1 : 0 }, uArms: { value: meta.shoulders_seated ? 1 : 0 }, uHasFrames: { value: 0 },
       uCentre: { value: new THREE.Vector3() }, uHalf: { value: halfExtentM }, uZ: { value: 0 }, uWindow: { value: new THREE.Vector2(40, 400) },
       uPlaneFrame: { value: -1 },                          // >= 0: the slice plane is carried by this frame (body-aligned)
+      uPlane: { value: 0 },                                // 0 = coronal, 1 = sagittal, 2 = axial
+      uSlab: { value: 0 },                                 // > 0: thick-slab MIP thickness in metres
       uRight: { value: new THREE.Vector3(1, 0, 0) }, uUp: { value: new THREE.Vector3(0, -1, 0) }, uFwd: { value: new THREE.Vector3(0, 0, 1) },
       uDepth: { value: 0.55 },                             // the ray is marched this far either side of the centre
     };
@@ -78,28 +83,46 @@ export class CtVolumeView {
         const int MAXF = ${MAX_FRAMES};
         uniform sampler3D uVol; uniform vec3 uOrigin; uniform vec3 uExtent;
         uniform sampler3D uPet; uniform vec3 uPetOrigin; uniform vec3 uPetExtent; uniform float uPetOn; uniform float uPetGain;
-        uniform mat3 uR[MAXF]; uniform vec3 uC[MAXF]; uniform vec3 uCp[MAXF]; uniform float uS[MAXF];
-        uniform float uLevels[MAXF]; uniform int uNChain; uniform float uHipY; uniform float uCutY; uniform float uLegs; uniform float uHasFrames;
+        uniform mat3 uR[MAXF]; uniform mat3 uRinv[MAXF]; uniform vec3 uC[MAXF]; uniform vec3 uCp[MAXF]; uniform float uS[MAXF];
+        uniform float uLevels[MAXF]; uniform int uNChain; uniform int uArmL; uniform int uArmR; uniform int uThighL; uniform int uThighR; uniform int uGirdleL; uniform int uGirdleR;
+        uniform float uHipY; uniform float uCutY; uniform float uLegs; uniform float uArms; uniform float uHasFrames;
         uniform vec3 uCentre; uniform float uHalf; uniform float uZ; uniform vec2 uWindow; uniform int uPlaneFrame;
+        uniform int uPlane; uniform float uSlab;
         uniform vec3 uRight; uniform vec3 uUp; uniform vec3 uFwd; uniform float uDepth;
         in vec2 vUv; out vec4 outColor;
-        // rest point that frame k sends to p:  p = s R (y - c) + cp
-        vec3 back(int k, vec3 p){ return uC[k] + (transpose(uR[k]) * (p - uCp[k])) / uS[k]; }
+        // rest point that frame k sends to p:  p = s R (y - c) + cp  =>  y = c + (R^T / s) (p - cp)
+        vec3 back(int k, vec3 p){ return uC[k] + uRinv[k] * (p - uCp[k]); }
         // one re-blend: the frames are chosen by the current estimate y of the rest point
         vec3 refine(vec3 y, vec3 p){
           int lo = 0;                                     // chain frames bracketing the rest height (y is down: higher = smaller y)
           for (int i = 1; i < uNChain - 1; i++) if (y.y < uLevels[i]) lo = i;
           float t = clamp((uLevels[lo] - y.y) / max(uLevels[lo] - uLevels[lo + 1], 1e-5), 0.0, 1.0);
           vec3 yn = mix(back(lo, p), back(lo + 1, p), t);
+          if (uArms > 0.5) {
+            float ax = abs(y.x);
+            float wy = 1.0 - smoothstep(-1.16, -1.06, y.y);
+            if (wy > 0.0 && ax > 0.085) {
+              int gIdx = y.x > 0.0 ? uGirdleL : uGirdleR;
+              int aIdx = y.x > 0.0 ? uArmL : uArmR;
+              float ribHalf = mix(0.130, 0.085, clamp((-1.24 - y.y) / 0.18, 0.0, 1.0));
+              float wg = wy * smoothstep(ribHalf, ribHalf + 0.055, ax);
+              float wa = wy * smoothstep(0.155, 0.215, ax);
+              vec3 yg = mix(back(gIdx, p), back(aIdx, p), clamp(wa / max(wg, 1e-4), 0.0, 1.0));
+              yn = mix(yn, yg, max(wg, wa));
+            }
+          }
           // thighs: below the hip joint the leg's own frame takes over, left or right. Only for a scan that includes the legs: one
           // that ends at the hips stays with the pelvis down to its end (a raised thigh otherwise smears the scan's end face)
           float wt = uLegs * smoothstep(0.0, 1.0, (y.y - (uHipY - 0.03)) / 0.12);
-          if (wt > 0.0) yn = mix(yn, back(uNChain + (y.x > 0.0 ? 2 : 3), p), wt);
+          if (wt > 0.0) yn = mix(yn, back(y.x > 0.0 ? uThighL : uThighR, p), wt);
           return yn;
         }
         vec3 toRest(vec3 p){
           vec3 y = back(0, p);
-          for (int it = 0; it < 10; it++) y = refine(y, p);   // the neck, where neighbouring frames differ most, needs the most
+          for (int it = 0; it < 12; it++) {
+            vec3 yn = refine(y, p);
+            y = uArms > 0.5 ? mix(y, yn, 0.75) : yn;
+          }
           return y;
         }
         float huAt(vec3 y){
@@ -120,15 +143,33 @@ export class CtVolumeView {
       vertexShader: "out vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }", fragmentShader: common + main });
     // Both passes write (grey, pet, 0, 1) with grey and pet in 0..1.
     this.sliceMat = mkMat(`
-        void main(){
-          // same picture as the label slice and the DRR: seen from the front, world +x (the patient's left) to the image right, head up
-          vec3 p = vec3(uCentre.x + (vUv.x - 0.5) * 2.0 * uHalf, uCentre.y - (vUv.y - 0.5) * 2.0 * uHalf, uZ);
-          // body-aligned: the plane is a coronal plane of the REST body carried by one trunk frame, so it stays coronal when the
-          // person turns, while bending, twisting and head motion still deform what it cuts
+        vec3 planePoint(float du, float dv, float zOff){
+          if (uPlane == 1) return vec3(uZ + zOff, uCentre.y - dv, uCentre.z + du);         // sagittal: anterior (-z) left, head (-y) up
+          if (uPlane == 2) return vec3(uCentre.x + du, uZ + zOff, uCentre.z - dv);         // axial: patient left (+x) right, anterior (-z) top
+          return vec3(uCentre.x + du, uCentre.y - dv, uZ + zOff);                          // coronal: patient left (+x) right, head (-y) up
+        }
+        vec3 mapSample(vec3 p0){
+          vec3 p = p0;
           if (uPlaneFrame >= 0 && uHasFrames > 0.5) p = uCp[uPlaneFrame] + uS[uPlaneFrame] * (uR[uPlaneFrame] * (p - uC[uPlaneFrame]));
-          vec3 y = uHasFrames > 0.5 ? toRest(p) : p;
-          float g = clamp((huAt(y) - (uWindow.x - 0.5 * uWindow.y)) / uWindow.y, 0.0, 1.0);
-          outColor = vec4(g, uPetOn > 0.5 ? clamp(petAt(y), 0.0, 1.0) : 0.0, 0.0, 1.0);
+          return uHasFrames > 0.5 ? toRest(p) : p;
+        }
+        void main(){
+          float h = uPlane == 2 ? uHalf * 0.62 : uHalf;                                    // tighter framing on axial cross-sections
+          float du = (vUv.x - 0.5) * 2.0 * h, dv = (vUv.y - 0.5) * 2.0 * h;
+          float hu = -1000.0, pet = 0.0;
+          if (uSlab > 0.001) {
+            for (int s = -2; s <= 2; s++) {
+              vec3 y = mapSample(planePoint(du, dv, 0.25 * float(s) * uSlab));
+              hu = max(hu, huAt(y));
+              if (uPetOn > 0.5) pet = max(pet, petAt(y));
+            }
+          } else {
+            vec3 y = mapSample(planePoint(du, dv, 0.0));
+            hu = huAt(y);
+            if (uPetOn > 0.5) pet = petAt(y);
+          }
+          float g = clamp((hu - (uWindow.x - 0.5 * uWindow.y)) / uWindow.y, 0.0, 1.0);
+          outColor = vec4(g, clamp(pet, 0.0, 1.0), 0.0, 1.0);
         }`);
     this.drrMat = mkMat(`
         const int STEPS = ${STEPS};
@@ -148,7 +189,7 @@ export class CtVolumeView {
               if (uPetOn > 0.5) pet = max(pet, petAt(y));
             }
             p += stepv;
-            if (uHasFrames > 0.5) { y = refine(y + stepv, p); y = refine(y, p); } else y = p;
+            if (uHasFrames > 0.5) { y = refine(y + stepv, p); vec3 yn = refine(y, p); y = uArms > 0.5 ? mix(y, yn, 0.8) : yn; } else y = p;
           }
           // line integrals in metres of water-equivalent path; bone weighted up as a kV radiograph does
           float path = (0.15 * soft + 4.0 * bone) * dt;
@@ -164,25 +205,30 @@ export class CtVolumeView {
     // Resolve: grey, or with a reference the reference in green under the live picture in magenta (as the surface DRR does);
     // PET in a hot colour scale on top when there is no reference.
     this.resolve = new THREE.ShaderMaterial({
-      depthTest: false, depthWrite: false,
-      uniforms: { uT: { value: null }, uRefT: { value: null }, uRef: { value: 0 }, uPx: { value: 0 }, uBlur: { value: 0 }, uPetMix: { value: 0 } },
-      vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
+      glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false,
+      uniforms: { uT: { value: null }, uRefT: { value: null }, uRef: { value: 0 }, uPx: { value: 0 }, uBlur: { value: 0 }, uSharp: { value: 0 }, uInvert: { value: 0 }, uPetMix: { value: 0 } },
+      vertexShader: "out vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
       fragmentShader: `
-        uniform sampler2D uT; uniform sampler2D uRefT; uniform float uRef; uniform float uPx; uniform float uBlur; uniform float uPetMix; varying vec2 vUv;
+        precision highp float;
+        uniform sampler2D uT; uniform sampler2D uRefT; uniform float uRef; uniform float uPx; uniform float uBlur; uniform float uSharp; uniform float uInvert; uniform float uPetMix;
+        in vec2 vUv; out vec4 outColor;
         vec2 soft(sampler2D t){
-          vec2 c = texture2D(t, vUv).rg;
-          if (uBlur < 0.5) return c;
-          c *= 0.28;
-          for (int i = 0; i < 4; i++) { float a = 1.5707963 * float(i); vec2 d = vec2(cos(a), sin(a)); c += texture2D(t, vUv + d * uPx).rg * 0.12; c += texture2D(t, vUv + vec2(d.x - d.y, d.x + d.y) * uPx).rg * 0.06; }
-          return c;
+          vec2 c0 = texture(t, vUv).rg;
+          if (uBlur < 0.5 && uSharp <= 0.0) return c0;
+          vec2 b = c0 * 0.28;
+          for (int i = 0; i < 4; i++) { float a = 1.5707963 * float(i); vec2 d = vec2(cos(a), sin(a)); b += texture(t, vUv + d * uPx).rg * 0.12; b += texture(t, vUv + vec2(d.x - d.y, d.x + d.y) * uPx).rg * 0.06; }
+          vec2 base = uBlur > 0.5 ? b : c0;
+          float r = clamp(base.r + uSharp * (c0.r - b.r), 0.0, 1.0);
+          return vec2(uInvert > 0.5 ? 1.0 - r : r, base.g);
         }
         void main(){
           vec2 v = soft(uT); float r = soft(uRefT).r;
+          if (uBlur < 0.5 && uSharp <= 0.0 && uInvert > 0.5) { v.r = 1.0 - v.r; r = 1.0 - r; }
           vec3 col = mix(vec3(v.r), vec3(v.r, r, v.r), uRef);
           float x = v.g;                                   // PET: black-red-yellow-white, more opaque the hotter
           vec3 hot = vec3(clamp(3.0 * x, 0.0, 1.0), clamp(3.0 * x - 1.0, 0.0, 1.0), clamp(3.0 * x - 2.0, 0.0, 1.0));
           col = mix(col, hot, uPetMix * (1.0 - uRef) * smoothstep(0.06, 0.45, x) * 0.8);
-          gl_FragColor = vec4(col, 1.0);
+          outColor = vec4(col, 1.0);
         }` });
     this.resolveScene = new THREE.Scene();
     this.resolveScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.resolve));
@@ -190,6 +236,9 @@ export class CtVolumeView {
 
   setWindow(level, width) { this.uniforms.uWindow.value.set(level, width); }
   setPet(on) { this.petOn = !!on && this.hasPet; }
+  setPlane(plane) { this.plane = plane || "coronal"; }
+  setSlab(slabM) { this.slabM = Math.max(0, Number(slabM) || 0); }
+  setInvert(on) { this.invert = !!on; }
 
   // Keep the next rendered frame of each picture as its reference (green). The pictures must then be camera-fixed to mean anything:
   // the page renders the slice in the camera plane while a reference is held.
@@ -197,27 +246,40 @@ export class CtVolumeView {
   clearReference(which = null) { for (const [k, p] of Object.entries(this.passes)) if (!which || k === which) { p.captureNext = false; p.hasReference = false; } }
   holdsReference(which) { const p = this.passes[which]; return p.hasReference || p.captureNext; }
 
-  // Front-to-back position (raw frame z, front is -z) of the anchor bone in its current pose.
-  anchorZ() {
-    if (!this.anchor) return 0;
-    const a = this.anchor.mesh.geometry.attributes.position.array;
-    let z = 0;
-    for (let i = 2; i < a.length; i += 3) z += a[i];
-    return z / (a.length / 3);
+  // Position [x, y, z] (raw frame, front is -z) of the anchor bone in its current pose.
+  anchorPos() {
+    if (!this.anchor) return [0, -1.27, 0];
+    const a = this.anchor.mesh.geometry.attributes.position.array, n = a.length / 3;
+    if (!n) return [0, -1.27, 0];
+    let x = 0, y = 0, z = 0;
+    for (let i = 0; i < a.length; i += 3) { x += a[i]; y += a[i + 1]; z += a[i + 2]; }
+    return [x / n, y / n, z / n];
   }
+  anchorZ() { return this.anchorPos()[2]; }
 
   _frames() {
     const u = this.uniforms, fr = this.layer.lastFrames;
+    const putFrame = (k, f) => {
+      if (!f || k < 0 || k >= MAX_FRAMES) return;
+      const R = f.R, s = f.s || 1, invS = 1 / s;
+      u.uR.value[k].set(R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]);     // row-major in, so the shader's uR * v is R v
+      u.uRinv.value[k].set(R[0] * invS, R[3] * invS, R[6] * invS, R[1] * invS, R[4] * invS, R[7] * invS, R[2] * invS, R[5] * invS, R[8] * invS);
+      u.uC.value[k].set(f.c[0], f.c[1], f.c[2]); u.uCp.value[k].set(f.cp[0], f.cp[1], f.cp[2]); u.uS.value[k] = s;
+    };
     if (fr && fr.soft) {
       const n = Math.min(fr.soft.length, MAX_FRAMES);
-      for (let k = 0; k < n; k++) {
-        const f = fr.soft[k], R = f.R;
-        u.uR.value[k].set(R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]);     // row-major in, so the shader's uR * v is R v
-        u.uC.value[k].set(f.c[0], f.c[1], f.c[2]); u.uCp.value[k].set(f.cp[0], f.cp[1], f.cp[2]); u.uS.value[k] = f.s || 1;
+      for (let k = 0; k < n; k++) putFrame(k, fr.soft[k]);
+      if (this.meta.shoulders_seated && fr.F) {
+        if (fr.F.humerus_left) putFrame(this.nChain, fr.F.humerus_left);
+        if (fr.F.humerus_right) putFrame(this.nChain + 1, fr.F.humerus_right);
+        if (fr.F.scapula_left) putFrame(this.nChain + 4, fr.F.scapula_left);
+        if (fr.F.scapula_right) putFrame(this.nChain + 5, fr.F.scapula_right);
       }
       u.uHasFrames.value = 1;
     }
     u.uHalf.value = this.half; u.uPetOn.value = this.petOn ? 1 : 0;
+    u.uPlane.value = this.plane === "sagittal" ? 1 : this.plane === "axial" ? 2 : 0;
+    u.uSlab.value = this.slabM;
   }
 
   _draw(which, material, viewport, blur) {
@@ -232,32 +294,34 @@ export class CtVolumeView {
     renderer.setRenderTarget(prev);
     const r = this.resolve.uniforms;
     r.uT.value = pass.target.texture; r.uRefT.value = pass.ref.texture; r.uRef.value = pass.hasReference ? 1 : 0;
-    r.uPx.value = 1 / pass.size; r.uBlur.value = blur ? 1 : 0; r.uPetMix.value = this.petOn ? 1 : 0;
+    r.uPx.value = 1 / pass.size; r.uBlur.value = blur ? 1 : 0;
+    r.uSharp.value = which === "drr" ? this.sharp : 0.15;
+    r.uInvert.value = which === "drr" && this.invert ? 1 : 0;
+    r.uPetMix.value = this.petOn ? 1 : 0;
     if (viewport) { renderer.setViewport(viewport.x, viewport.y, viewport.w, viewport.h); renderer.setScissor(viewport.x, viewport.y, viewport.w, viewport.h); renderer.setScissorTest(true); }
     renderer.render(this.resolveScene, this.cam);
     renderer.autoClear = autoClear;
     if (viewport) renderer.setScissorTest(false);
   }
 
-  // Slice. centre: [x, y] picture centre (raw MHR frame, metres); offsetM: slice position relative to the anchor bone (negative =
-  // anterior). bodyAligned: cut a coronal plane of the rest body carried by the anchor vertebra's frame (centre is then ignored:
-  // the picture is centred on the rest body); otherwise the plane is fixed to the camera, like the DRR.
-  render(centre = [0, -1.3], offsetM = -0.05, viewport = null, bodyAligned = true) {
+  // Slice. centre: [x, y, z] picture centre (raw MHR frame, metres); offsetM: slice position relative to the anchor bone.
+  render(centre = [0, -1.3, 0], offsetM = -0.05, viewport = null, bodyAligned = true) {
     const u = this.uniforms;
     this._frames();
+    const axisIdx = this.plane === "sagittal" ? 0 : this.plane === "axial" ? 1 : 2;
     const k = this.anchor ? 1 + this.layer.atlas.chain.indexOf(this.anchor.s.name) : 0;      // soft frames: pelvis, then the chain
     if (bodyAligned && k > 0) {
-      u.uPlaneFrame.value = k; u.uCentre.value.set(0, -1.3, 0); u.uZ.value = this.anchor.s.centroid[2] + offsetM;
+      u.uPlaneFrame.value = k; u.uCentre.value.set(0, -1.3, 0);
+      u.uZ.value = this.anchor.s.centroid[axisIdx] + offsetM;
       if (this.followCentre && centre && u.uHasFrames.value > 0.5) {
-        // a zoomed picture is centred on a point of the POSED body: here the plane is drawn in rest coordinates, so that
-        // point is taken back through the frame that carries the plane (rest = c + R^T (p - cp) / s)
-        const THREE = this.THREE, R = u.uR.value[k].clone().transpose();
-        const rest = new THREE.Vector3(centre[0], centre[1], centre.length > 2 && centre[2] ? centre[2] : this.anchorZ()).sub(u.uCp.value[k]).applyMatrix3(R)
-          .multiplyScalar(1 / (u.uS.value[k] || 1)).add(u.uC.value[k]);
-        u.uCentre.value.set(rest.x, rest.y, 0);
+        const THREE = this.THREE, ap = this.anchorPos();
+        const rest = new THREE.Vector3(centre[0], centre[1], centre.length > 2 && centre[2] ? centre[2] : ap[2]).sub(u.uCp.value[k])
+          .applyMatrix3(u.uRinv.value[k]).add(u.uC.value[k]);
+        u.uCentre.value.set(rest.x, rest.y, rest.z);
       }
     } else {
-      u.uPlaneFrame.value = -1; u.uCentre.value.set(centre[0], centre[1], 0); u.uZ.value = this.anchorZ() + offsetM;
+      const ap = this.anchorPos();
+      u.uPlaneFrame.value = -1; u.uCentre.value.set(centre[0], centre[1], centre[2] || ap[2]); u.uZ.value = ap[axisIdx] + offsetM;
     }
     this._draw("slice", this.sliceMat, viewport, false);
   }

@@ -37,6 +37,11 @@ export function parseAtlas(meta, buf) {
       faces: e.idx_type === "u16" ? Uint32Array.from(new Uint16Array(buf, e.idx, e.n_tris * 3))
                                   : new Uint32Array(buf.slice(e.idx, e.idx + e.n_tris * 12)),
     };
+    if (!s.centroid && n > 0) {
+      let cx = 0, cy = 0, cz = 0;
+      for (let i = 0; i < s.pos.length; i += 3) { cx += s.pos[i]; cy += s.pos[i + 1]; cz += s.pos[i + 2]; }
+      s.centroid = [cx / n, cy / n, cz / n];
+    }
     if (e.bind === "soft") {
       s.infIdx = new Uint8Array(buf.slice(e.inf_idx, e.inf_idx + n * 3));
       s.infW = new Float32Array(buf.slice(e.inf_w, e.inf_w + n * 12));
@@ -271,7 +276,7 @@ function physioCumulative(chain) {
 // the bones inside the body better than anchoring to the joint centres.
 // bodyScale: every frame carries a uniform scale s (the person's segment size relative to the neutral body, segmentScale) applied
 // about the frame's rest centre, so the skeleton is sized to the body it sits in. Mirrors Atlas.segment_transforms / frames in runtime.py.
-export function computeFrames(atlas, skin, breath = 0, depth = 1, spine = "skin", supportStride = 1, mhrJoints = null, bodyScale = true) {
+export function computeFrames(atlas, skin, breath = 0, depth = 1, spine = "skin", supportStride = 1, mhrJoints = null, bodyScale = true, jointRules = true) {
   const SEG = Object.fromEntries(atlas.segments.map((g, i) => [g.name, i]));
   const mhr = mhrJoints ? atlas.mhr : null;
   const T = atlas.segments.map(g => {
@@ -337,8 +342,10 @@ export function computeFrames(atlas, skin, breath = 0, depth = 1, spine = "skin"
       cf.push({ q: q[i], R: quatToR(q[i]), c: c[i], cp: [cp[i][0] + out[0], cp[i][1] + out[1], cp[i][2] + out[2]], s: kc[i] });
     }
   }
-  const F = jointFrames(atlas, T, cf, SEG, breath, depth, mhr ? mhrJoints : null, T[SEG.head]);
-  if (mhr && mhr.limbs) {                                      // limb bones sized to this person's bone lengths
+  const F = jointRules
+    ? jointFrames(atlas, T, cf, SEG, breath, depth, mhr ? mhrJoints : null, T[SEG.head])
+    : legacyFrames(atlas, T, cf, SEG);
+  if (jointRules && mhr && mhr.limbs) {                        // limb bones sized to this person's bone lengths
     const P = mhrJoints.pos;
     for (const bone in mhr.limbs) {
       if (!F[bone]) continue;
@@ -348,7 +355,32 @@ export function computeFrames(atlas, skin, breath = 0, depth = 1, spine = "skin"
     }
   }
   const soft = [T[SEG.pelvis], ...cf, T[SEG.head], T[SEG.uparm_l], T[SEG.uparm_r], T[SEG.thigh_l], T[SEG.thigh_r]];
-  return { T, cf, soft, F, mhr: mhrJoints && atlas.mhr ? { meta: atlas.mhr, joints: mhrJoints, scale: bodyScale, cache: {}, skin } : null, jawRad: 0 };
+  return { T, cf, soft, F, jointRules, mhr: mhrJoints && atlas.mhr ? { meta: atlas.mhr, joints: mhrJoints, scale: bodyScale, cache: {}, skin } : null, jawRad: 0 };
+}
+
+function legacyFrames(atlas, T, cf, SEG) {
+  const chain = atlas.chain, idx = Object.fromEntries(chain.map((n, i) => [n, i])), F = {};
+  const attachRange = (lo, hi) => {
+    const want = [];
+    for (let k = lo; k <= hi; k++) if (("vertebrae_T" + k) in idx) want.push("vertebrae_T" + k);
+    return want.length ? want.map(v => [cf[idx[v]], 1 / want.length]) : null;
+  };
+  for (const s of atlas.structures) {
+    if (s.bind !== "joint") continue;
+    const n = s.name, m = n.match(/^rib_(?:left|right)_(\d+)$/);
+    if (m && ("vertebrae_T" + m[1]) in idx) { F[n] = cf[idx["vertebrae_T" + m[1]]]; continue; }
+    let wf = null;
+    if (n === "sternum") wf = attachRange(2, 7);
+    else if (n === "costal_cartilages") wf = attachRange(5, 9);
+    else if (n.startsWith("clavicula_")) wf = attachRange(1, 2);
+    else if (n.startsWith("scapula_")) wf = attachRange(3, 6);
+    if (wf) { F[n] = blendFrame(s.centroid, wf); continue; }
+    const side = n.endsWith("_left") ? "l" : "r";
+    if (n.startsWith("humerus_")) F[n] = T[SEG["uparm_" + side]];
+    else if (n.startsWith("femur_")) F[n] = T[SEG["thigh_" + side]];
+    else if (n === "skull") F[n] = T[SEG.head];
+  }
+  return F;
 }
 
 // Frame of a bone that is rigid with an MHR joint ("mhr" bind): it keeps its rest place relative to the joint, turns with it and is
@@ -505,7 +537,7 @@ export function transformStructure(s, fr, P, N, rn, f = 1) {
     }
     return;
   }
-  if (s.cartOwner && F.sternum) {                      // flexible costal cartilage (see prepareCartilage)
+  if (s.cartOwner && fr.jointRules !== false && F.sternum) {                      // flexible costal cartilage (see prepareCartilage)
     const S = F.sternum;
     for (let v = 0; v < p.length; v += 3) {
       const Fr = F[s.cartOwner[v / 3]], w = s.cartW[v / 3], R = Fr.R, c = Fr.c, cp = Fr.cp, k1 = Fr.s || 1, k2 = S.s || 1;
@@ -609,6 +641,24 @@ export class AnatomyLayer {
   }
   setGroupVisible(name, on) { on ? this.visibleGroups.add(name) : this.visibleGroups.delete(name); this._applyVisibility(); }
   setOpacity(a) { for (const { mesh } of this.entries) { mesh.material.opacity = a; mesh.material.transparent = a < 1; mesh.material.needsUpdate = true; } }
+  setAlignmentTint(color = null, inRegion = null) {
+    for (const { s, mesh } of this.entries) {
+      const [br, bg, bb] = s.color;
+      if (!color) {
+        mesh.material.color.setRGB(br, bg, bb);
+        mesh.material.emissive.setRGB(0, 0, 0);
+        continue;
+      }
+      const active = !inRegion || inRegion(s);
+      if (active) {
+        mesh.material.color.setRGB(br * 0.42 + color.r * 0.58, bg * 0.42 + color.g * 0.58, bb * 0.42 + color.b * 0.58);
+        mesh.material.emissive.setRGB(color.r * 0.22, color.g * 0.22, color.b * 0.22);
+      } else {
+        mesh.material.color.setRGB(br * 0.55, bg * 0.55, bb * 0.55);
+        mesh.material.emissive.setRGB(0, 0, 0);
+      }
+    }
+  }
   setEnabled(on) { this.group.visible = on; }
   _applyVisibility() { for (const { s, mesh } of this.entries) mesh.visible = this.visibleGroups.has(s.group) && !(this._undriven && s.bind === "mhr"); }
 
@@ -617,7 +667,7 @@ export class AnatomyLayer {
   // mhrJoints: optional { pos, rot } of the MHR skeleton (see computeFrames); used when this.useJoints is on.
   update(skin, breath = 0, depth = 1, mhrJoints = null) {
     if ((!this.group.visible && !this.xrayActive && !this.ctActive) || !skin) return;
-    const fr = computeFrames(this.atlas, skin, breath, depth, this.spine, this.supportStride, this.useJoints === false ? null : mhrJoints, this.bodyScale !== false), f = this.flipYZ ? -1 : 1;
+    const fr = computeFrames(this.atlas, skin, breath, depth, this.spine, this.supportStride, this.useJoints === false ? null : mhrJoints, this.bodyScale !== false, this.jointRules !== false), f = this.flipYZ ? -1 : 1;
     fr.jawRad = (this.jawDeg || 0) * Math.PI / 180;        // jaw opening from the face tracker (degrees), 0 = closed
     this.lastFrames = fr;                                  // the frames of this pose (the CT volume view warps with them)
     const undriven = !fr.mhr;                              // bones bound to MHR joints cannot be placed without the joints

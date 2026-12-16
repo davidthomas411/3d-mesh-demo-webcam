@@ -111,6 +111,9 @@
 <body>
   <div id="controls">
     <button id="start">Start webcam and inference</button>
+    <select id="cameraSelect" title="Select webcam device" style="padding:8px 10px;font-size:13px;background:#222;color:#eee;border:1px solid #555;border-radius:4px;max-width:230px;">
+      <option value="">Default webcam</option>
+    </select>
     <button id="startVideo" type="button">Use a video file</button>
     <input id="videoFile" type="file" accept="video/*" hidden>
     <button id="stop" disabled>Stop</button>
@@ -272,11 +275,11 @@
                 id="translationTolerance"
                 type="range"
                 min="1"
-                max="20"
+                max="30"
                 step="1"
-                value="3">
+                value="5">
               <output id="translationToleranceValue">
-                10.0 mm
+                5 mm
               </output>
             </div>
           </label>
@@ -287,12 +290,12 @@
               <input
                 id="rotationTolerance"
                 type="range"
-                min="0.1"
+                min="0.5"
                 max="10"
-                step="0.1"
+                step="0.5"
                 value="2">
               <output id="rotationToleranceValue">
-                1.0°
+                2.0°
               </output>
             </div>
           </label>
@@ -393,8 +396,7 @@
       </div>
 
       <div id="serverConfig">
-        512 model input · YOLO11m-Pose<br>
-        RTX A6000 · WebSocket · 8 CPU threads
+        Waiting for local server status...
       </div>
     </div>
 
@@ -476,6 +478,7 @@
     import { loadCtVolume, loadPetVolume, CtVolumeView } from "/anatomy/ctvol.js";
 
     const button = document.getElementById("start");
+    const cameraSelect = document.getElementById("cameraSelect");
     const stopButton = document.getElementById("stop");
     const videoButton = document.getElementById("startVideo");
     const videoFileInput = document.getElementById("videoFile");
@@ -578,6 +581,7 @@
     let skelLayer = null;
     let skeletonMode = "ct";          // "skel" | "ct"
     let anatomyShown = true;
+    let syncSkinOpacity = () => {};
     const CT_BONE_GROUPS = ["skull", "spine", "ribcage", "shoulder", "pelvis_leg"];
     const SKEL_GROUPS = ["skel_axial", "skel_arm", "skel_limbs"];
     const drrCanvas = document.getElementById("drrCanvas");
@@ -596,7 +600,7 @@
         try {
           subjects = await fetch("/subjects").then((r) => (r.ok ? r.json() : []));
           const wanted = new URLSearchParams(window.location.search).get("ct");
-          const chosen = subjects.find((x) => x.id === wanted) || subjects.find((x) => x.pet === "measured") || subjects[0];
+          const chosen = subjects.find((x) => x.id === wanted) || subjects.find((x) => x.id === "s1159") || subjects[0];
           if (chosen) { subjectId = chosen.id; atlasBase = "/atlas/subjects/" + chosen.id + "/"; }
         } catch (error) {
           subjects = [];
@@ -607,18 +611,19 @@
         );
         // Bones are drawn opaque so the depth buffer orders them correctly under the translucent skin
         // (two translucent layers are sorted per object, which made bones inside the body look as if they were in front of it).
-        anatomyLayer = new AnatomyLayer(THREE, atlas, { flipYZ: false, opacity: 1 });
+        anatomyLayer = new AnatomyLayer(THREE, atlas, { flipYZ: false, opacity: 1, supportStride: 2 });
         anatomyLayer.visibleGroups = new Set(CT_BONE_GROUPS);
         anatomyLayer._applyVisibility();
         bodyMesh.add(anatomyLayer.group);
         try {
           const skel = await loadAtlas(atlasBase + "skel.json", atlasBase + "skel.bin");
-          skelLayer = new AnatomyLayer(THREE, skel, { flipYZ: false, opacity: 1 });
+          skelLayer = new AnatomyLayer(THREE, skel, { flipYZ: false, opacity: 1, supportStride: 2 });
           bodyMesh.add(skelLayer.group);
           skeletonMode = "skel";
         } catch (error) {
           skelLayer = null;           // no SKEL atlas on this machine: CT bones only
         }
+        initCtPlaneIndicator();
         try {
           ctVolume = await loadCtVolume(atlasBase + "ct_volume.json", atlasBase + "ct_volume.bin");
           petVolume = await loadPetVolume(atlasBase + "ct_pet.json", atlasBase + "ct_pet.bin");
@@ -655,10 +660,14 @@
       };
     }
 
+    let imagingDirty = true;
+    function markImagingDirty() { imagingDirty = true; }
+
     function rigUpdate(values) {
       const { skin, joints } = splitRigInput(values);
       anatomyLayer.update(skin, 0, 1, joints);
       if (skelLayer) skelLayer.update(skin, 0, 1, joints);
+      imagingDirty = true;
     }
 
     function rigNeeded() {
@@ -698,21 +707,68 @@
     // which bones: "surfaces" (the skeleton drawn in the 3-D view, SKEL or CT atlas) or "atlas" (always the CT atlas bones).
     let drrSource = "surfaces";
     let drrBlend = 0.5;
+    let drrSoftOn = true;
+    let drrInvert = false;
     let lastVoxelDrrMs = 0;
     let ctVolView = null;             // real CT, deformed live
     let ctSource = "labels";          // "real" | "labels"
     let ctBodyAligned = true;         // real CT: slice plane carried by the trunk (stays coronal) or fixed to the camera
-    const CT_WINDOWS = { soft: [40, 400], bone: [400, 1800], lung: [-600, 1500] };
+    let ctPlane = "coronal";          // "coronal" | "sagittal" | "axial"
+    let ctSlabM = 0;                  // 0 = thin slice, >0 = thick-slab MIP in metres
+    let showCtPlane3D = true;
+    let ctPlaneGroup = null;
+    const CT_WINDOWS = { soft: [40, 400], mediastinum: [50, 350], bone: [400, 1800], lung: [-600, 1500] };
     let ctOn = false;
     let ctOffsetM = -0.05;
     let imagingVisible = true;
     let insetCentreCam = null;        // picture centre in camera space (x, y), set from the first mesh
+
+    function initCtPlaneIndicator() {
+      if (ctPlaneGroup || !bodyMesh) return;
+      ctPlaneGroup = new THREE.Group();
+      const fill = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({ color: 0x35d5ff, transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false })
+      );
+      const pts = [new THREE.Vector3(-0.5, -0.5, 0), new THREE.Vector3(0.5, -0.5, 0), new THREE.Vector3(0.5, 0.5, 0), new THREE.Vector3(-0.5, 0.5, 0)];
+      const border = new THREE.LineLoop(
+        new THREE.BufferGeometry().setFromPoints(pts),
+        new THREE.LineBasicMaterial({ color: 0x35d5ff, transparent: true, opacity: 0.65 })
+      );
+      ctPlaneGroup.add(fill, border);
+      ctPlaneGroup.visible = false;
+      bodyMesh.add(ctPlaneGroup);
+    }
+
+    function updateCtPlaneIndicator(viewCentre, half) {
+      if (!ctPlaneGroup) return;
+      const show = showCtPlane3D && ctOn && bodyMesh && bodyMesh.visible && anatomyLayer;
+      ctPlaneGroup.visible = !!show;
+      if (!show) return;
+      const ap = ctVolView ? ctVolView.anchorPos() : ctView ? ctView.anchorPos() : [0, -1.27, 0];
+      const cx = viewCentre[0], cy = viewCentre[1], cz = viewCentre[2] || ap[2];
+      if (ctPlane === "sagittal") {
+        ctPlaneGroup.rotation.set(0, Math.PI / 2, 0);
+        ctPlaneGroup.position.set(ap[0] + ctOffsetM, cy, cz);
+        ctPlaneGroup.scale.set(2 * half, 2 * half, 1);
+      } else if (ctPlane === "axial") {
+        const hAx = half * 0.62;
+        ctPlaneGroup.rotation.set(Math.PI / 2, 0, 0);
+        ctPlaneGroup.position.set(cx, ap[1] + ctOffsetM, cz);
+        ctPlaneGroup.scale.set(2 * hAx, 2 * hAx, 1);
+      } else {
+        ctPlaneGroup.rotation.set(0, 0, 0);
+        ctPlaneGroup.position.set(cx, cy, ap[2] + ctOffsetM);
+        ctPlaneGroup.scale.set(2 * half, 2 * half, 1);
+      }
+    }
+
     // The DRR can be turned like the 3-D view: drag on it to orbit about the body, double-click to go back to the camera's view.
     // A captured DRR reference belongs to one viewpoint, so turning drops it.
     const drrOrbit = { yaw: 0, pitch: 0 };
     {
       let drag = null;
-      const dropReference = () => { for (const v of Object.values(xrayViews)) v.clearReference(); if (ctVolView) ctVolView.clearReference("drr"); };
+      const dropReference = () => { for (const v of Object.values(xrayViews)) v.clearReference(); if (ctVolView) ctVolView.clearReference("drr"); markImagingDirty(); };
       drrCanvas.style.cursor = "grab";
       drrCanvas.addEventListener("pointerdown", (e) => {
         if (e.shiftKey) return;                                 // shift-drag moves the zoomed picture (below)
@@ -747,6 +803,7 @@
     function dropImagingReferences() {
       for (const v of Object.values(xrayViews)) v.clearReference();
       if (ctVolView) ctVolView.clearReference();
+      markImagingDirty();
     }
     function selectedRegionBox() {
       if (!latestVertices) return null;
@@ -843,9 +900,12 @@
 
     function xrayViewFor(mode) {
       if (!xrayViews[mode]) {
+        const opts = { size: 512, skinGeometry: bodyMesh ? bodyMesh.geometry : null, organLayer: anatomyLayer };
         xrayViews[mode] = mode === "skel" && skelLayer
-          ? new XrayView(THREE, renderer, skelLayer, { size: 512 })
-          : new XrayView(THREE, renderer, anatomyLayer, { size: 512 });
+          ? new XrayView(THREE, renderer, skelLayer, opts)
+          : new XrayView(THREE, renderer, anatomyLayer, opts);
+        xrayViews[mode].setSoftTissue(drrSoftOn);
+        xrayViews[mode].setInvert(drrInvert);
       }
       return xrayViews[mode];
     }
@@ -859,15 +919,11 @@
       const showX = xrayOn && (voxelDrr || surfaceDrr), showC = ctOn && (real || ctView);
       drrFigure.style.display = showX ? "" : "none";
       ctFigure.style.display = showC ? "" : "none";
-      if (!imagingVisible || !(showX || showC)) return;
+      if (!imagingVisible || !(showX || showC)) { updateCtPlaneIndicator([0, -1.3, 0], 0.55); return; }
       const size = renderer.getSize(new THREE.Vector2());
       const s = Math.floor(Math.min(640, size.x, size.y));
       if (s < 32) return;
       const centre = [0, -1.3, 0];
-      // The pictures are in CAMERA space, like the 3-D view. The mesh vertices are relative to the body's own origin, which the
-      // estimator moves whenever the pose changes (a shrug dropped the skull in a body-centred picture although the head was still);
-      // the body's place in the camera is pred_cam_t. The picture centre is fixed in camera space when the first mesh arrives
-      // ("Reset 3D camera" re-centres it), so a still head stays still and a captured reference shows real displacement.
       if (!insetCentreCam && latestPredCamT) {
         insetCentreCam = [centre[0] + latestPredCamT[0], centre[1] + latestPredCamT[1]];
       }
@@ -877,8 +933,15 @@
       const refHeld = (ctVolView && (ctVolView.holdsReference("slice") || ctVolView.holdsReference("drr")))
         || Object.values(xrayViews).some((v) => v.hasReference);
       const iv = imagingViewNow(insetCentre, refHeld), viewCentre = iv.centre;
+      updateCtPlaneIndicator(viewCentre, iv.half);
+      if (!imagingDirty && !imgView.tracked) return;
+      const nowMs = performance.now(), drrDue = !voxelDrr || nowMs - lastVoxelDrrMs >= 50;
+      if (!showX || drrDue) imagingDirty = false;
       for (const v of Object.values(xrayViews)) v.half = iv.half;
-      if (ctVolView) { ctVolView.half = iv.half; ctVolView.followCentre = iv.custom; }
+      if (ctVolView) {
+        ctVolView.half = iv.half; ctVolView.followCentre = iv.custom;
+        ctVolView.setPlane(ctPlane); ctVolView.setSlab(ctSlabM); ctVolView.setInvert(drrInvert);
+      }
       if (ctView) ctView.half = iv.half;
       const zoomNote = iv.custom ? " | " + (0.55 / iv.half).toFixed(1) + "x" + (iv.label ? " on " + iv.label : "") : "";
       const dpr = renderer.getPixelRatio(), source = renderer.domElement;
@@ -888,9 +951,6 @@
         g.drawImage(source, 0, (size.y - s) * dpr, s * dpr, s * dpr, 0, 0, canvas.width, canvas.height);
         g.globalAlpha = 1;
       };
-      // The voxel DRR marches a ray per pixel: drawn at most 20 times a second, so that it never competes with the model for the
-      // GPU (drawn on every animation frame, two open pages were enough to slow inference to a second a frame).
-      const nowMs = performance.now(), drrDue = !voxelDrr || nowMs - lastVoxelDrrMs >= 50;
       if (showX && drrDue) {
         if (voxelDrr) lastVoxelDrrMs = nowMs;
         const turned = drrOrbit.yaw !== 0 || drrOrbit.pitch !== 0;
@@ -905,36 +965,50 @@
         const bones = drrSource === "atlas" || !(skeletonMode === "skel" && skelLayer) ? "CT atlas bones" : "SKEL skeleton";
         const what = voxelDrr && surfaceDrr ? "CT voxels + " + Math.round(drrBlend * 100) + "% " + bones + (petOn ? " + PET MIP" : "")
           : voxelDrr ? "CT voxels, atlas subject" + (petOn ? " + PET MIP" : "")
-          : bones;
+          : bones + (drrSoftOn ? " + soft tissue" : "");
         const view = turned
           ? "turned " + Math.round(drrOrbit.yaw * 180 / Math.PI) + "° / " + Math.round(drrOrbit.pitch * 180 / Math.PI) + "°, double-click to reset"
-          : "camera view, drag to turn";
+          : "AP view, drag to turn";
+        const modeTag = drrInvert ? "Fluoro" : "DRR X-ray";
         drrCaption.textContent = ((voxelDrr && ctVolView.holdsReference("drr")) || (surfaceDrr && surfaceDrr.hasReference))
-          ? "DRR X-ray (" + what + "): reference green, live magenta" + zoomNote
-          : "DRR X-ray (" + what + ", " + view + ")" + zoomNote;
+          ? modeTag + " (" + what + "): reference green, live magenta" + zoomNote
+          : modeTag + " (" + what + ", " + view + ")" + zoomNote;
       }
       if (showC) {
         // a reference only means something in a picture fixed to the camera: while one is held the slice is in the camera plane
         const held = real && ctVolView.holdsReference("slice"), aligned = ctBodyAligned && !held;
         if (real) ctVolView.render(viewCentre, ctOffsetM, { x: 0, y: 0, w: s, h: s }, aligned);
-        else ctView.render(viewCentre, ctOffsetM, { x: 0, y: 0, w: s, h: s });
+        else ctView.render(viewCentre, ctOffsetM, { x: 0, y: 0, w: s, h: s }, ctPlane);
         copyTo(ctCanvas);
-        const petNote = petOn && petVolume ? (petVolume.meta.simulated ? " + PET (simulated uptake)" : " + PET") : "";
-        ctCaption.textContent = !real ? "Label CT slice (atlas, not CT voxels)"
-          : held ? "CT, camera plane: reference green, live magenta"
-          : "CT" + petNote + ", reference subject, " + (ctVolume.meta.rigid ? "rigid" : "deformed live") + (aligned ? ", coronal to the body" : ", camera plane") + " (not this person's CT)";
+        const planeLabel = ctPlane.charAt(0).toUpperCase() + ctPlane.slice(1);
+        const slabNote = real && ctSlabM > 0.001 ? ", " + Math.round(ctSlabM * 1000) + " mm MIP" : "";
+        const petNote = petOn && petVolume ? (petVolume.meta.simulated ? " + PET (sim)" : " + PET") : "";
+        ctCaption.textContent = !real ? "Label CT (" + planeLabel.toLowerCase() + ", atlas surfaces)"
+          : held ? planeLabel + " CT, camera plane: reference green, live magenta"
+          : planeLabel + " CT" + petNote + slabNote + ", " + (ctVolume.meta.rigid ? "rigid" : "deformed live") + (aligned ? ", body-aligned" : ", camera-fixed");
         if (zoomNote) ctCaption.textContent += zoomNote;
       }
       renderer.setViewport(0, 0, size.x, size.y);
     }
 
     // Console/debug access to the live objects (used to check the views without a visible window).
-    window.demoDebug = () => ({ THREE, renderer, scene, camera, bodyMesh, anatomyLayer, skelLayer, xrayView, ctView, ctVolView, ctOffsetM, petVolume, drrSource });
+    window.demoDebug = () => ({ THREE, renderer, scene, camera, bodyMesh, anatomyLayer, skelLayer, xrayView, ctView, ctVolView, ctOffsetM, ctPlane, petVolume, drrSource });
 
+    let lastCappedTb = -1;
     function anatomyTick() {
-      if (!predictRig || !rigNeeded()) return;
-      const sample = rigStream.sample(performance.now());
-      if (sample) rigUpdate(sample);
+      if (!predictRig || !rigNeeded() || !rigStream.b) return;
+      const now = performance.now();
+      const atCap = now - rigStream.tb >= rigStream.horizonMs;
+      if (atCap && lastCappedTb === rigStream.tb) return;
+      if (atCap) lastCappedTb = rigStream.tb;
+      const sample = rigStream.sample(now);
+      if (sample) {
+        if (bodyMesh && bodyMesh.visible && !(depthFuse && fitStats.n)) {
+          bodyMesh.geometry.attributes.position.array.set(sample.subarray(0, N_SKIN));
+          bodyMesh.geometry.attributes.position.needsUpdate = true;
+        }
+        rigUpdate(sample);
+      }
     }
 
     /*
@@ -1016,6 +1090,12 @@
         (skelLayer ? '<option value="skel">SKEL (learned, whole skeleton)</option>' : '') +
         '<option value="ct">CT atlas bones</option>' +
         '</select></label>' +
+        '<label class="anaRow">Method ' +
+        '<select id="anaMethod">' +
+        '<option value="v4" selected>V4: Physiologic spine + MHR joints</option>' +
+        '<option value="v3">V3: Pinned joints (skin-patch fit)</option>' +
+        '<option value="v2">V2: Unpinned segments (naive baseline)</option>' +
+        '</select></label>' +
         (skelLayer
           ? '<label class="anaRow"><input id="anaJaw" type="checkbox" checked>' +
             '<span>Track the jaw (face tracker) <output id="anaJawStatus">off</output></span></label>'
@@ -1026,6 +1106,8 @@
         '<span>Scale skeleton to the body (off: atlas size)</span></label>' +
         '<label class="anaRow"><input id="anaPredict" type="checkbox" checked>' +
         '<span>Predict between updates (low latency)</span></label>' +
+        '<label class="anaRow"><input id="anaDepthEnable" type="checkbox">' +
+        '<span>Enable depth &amp; point cloud (Femto Bolt) <output id="anaDepthStatus"></output></span></label>' +
         '<label class="anaRow"><input id="anaCloud" type="checkbox">' +
         '<span>Depth point cloud (Femto Bolt) <output id="anaCloudStatus"></output></span></label>' +
         '<label class="anaRow"><input id="anaCloudPerson" type="checkbox">' +
@@ -1033,10 +1115,25 @@
         '<label class="anaRow"><input id="anaFuse" type="checkbox">' +
         '<span>Fit the mesh to the depth (low latency) <output id="anaFuseStatus"></output></span></label>' +
         '<label class="anaRow"><input id="anaZoomTrack" type="checkbox"><span>Zoom to region</span></label>' +
+        '<label class="anaRow" id="drrQuickRow">' +
+        '<button type="button" data-yaw="0" class="miniViewBtn">AP</button>' +
+        '<button type="button" data-yaw="0.7854" class="miniViewBtn">45°</button>' +
+        '<button type="button" data-yaw="1.5708" class="miniViewBtn">Lat</button>' +
+        '<button type="button" id="anaDrrInvert" class="miniViewBtn">Fluoro</button>' +
+        '</label>' +
+        '<label class="anaRow"><input id="anaDrrSoft" type="checkbox" checked>' +
+        '<span>Soft tissue &amp; lungs in bone DRR</span></label>' +
         '<label class="anaRow"><input id="anaXray" type="checkbox" checked>' +
         '<span>Live DRR X-ray</span></label>' +
         '<label class="anaRow"><input id="anaCt" type="checkbox" checked>' +
         '<span>Live CT slice</span></label>' +
+        '<label class="anaRow"><select id="anaCtPlane" title="CT slice orientation">' +
+        '<option value="coronal" selected>Coronal</option>' +
+        '<option value="sagittal">Sagittal</option>' +
+        '<option value="axial">Axial</option>' +
+        '</select></label>' +
+        '<label class="anaRow"><input id="anaCtPlane3D" type="checkbox" checked>' +
+        '<span>Show CT slice plane in 3-D view</span></label>' +
         (subjects.length > 1
           ? '<label class="anaRow">Reference CT <select id="anaSubject">' +
             subjects.map((x) => '<option value="' + x.id + '"' + (x.id === subjectId ? " selected" : "") + ">" +
@@ -1049,7 +1146,14 @@
             '<option value="real">Real CT, deformed (atlas subject)</option>' +
             '<option value="labels">Labels (flat grey per structure)</option></select></label>' +
             '<label class="anaRow">CT window <select id="anaCtWindow">' +
-            '<option value="soft">Soft tissue</option><option value="bone">Bone</option><option value="lung">Lung</option></select></label>' +
+            '<option value="soft">Soft tissue (40 / 400)</option>' +
+            '<option value="mediastinum">Mediastinum (50 / 350)</option>' +
+            '<option value="lung">Lung (-600 / 1500)</option>' +
+            '<option value="bone">Bone (400 / 1800)</option></select></label>' +
+            '<label class="anaRow">Slab thickness <select id="anaCtSlab">' +
+            '<option value="0" selected>Thin slice (1 voxel)</option>' +
+            '<option value="0.012">12 mm thick-slab MIP</option>' +
+            '<option value="0.025">25 mm thick-slab MIP</option></select></label>' +
             '<label class="anaRow"><input id="anaCtBody" type="checkbox" checked>' +
             '<span>CT plane follows the body (off: fixed to the camera)</span></label>' +
             '<label class="anaRow">CT <input id="anaDrrBlend" type="range" min="0" max="1" step="0.05" value="0.5"> bones' +
@@ -1059,7 +1163,7 @@
             '<option value="atlas">CT atlas bones</option></select></label>' +
             (petVolume
               ? '<label class="anaRow"><input id="anaPet" type="checkbox">' +
-                '<span>PET' + (petVolume.meta.simulated ? " (simulated)" : "") + '</span></label>'
+                '<span>PET' + (petVolume.meta.simulated ? " (sim)" : "") + '</span></label>'
               : '')
           : '') +
         '<label class="anaRow">Slice ' +
@@ -1096,11 +1200,16 @@
       const applySkin = () => {
         const on = anatomyShown;
         const a = Number(document.querySelector("#anaSkin").value);
-        skinMaterial.transparent = on && a < 1;
-        skinMaterial.opacity = on ? a : 1;
-        skinMaterial.depthWrite = !(on && a < 1);
+        const eff = on ? (referenceVertices ? Math.max(a, 0.50) : a) : 1;
+        skinMaterial.transparent = on && eff < 1;
+        skinMaterial.opacity = eff;
+        skinMaterial.depthWrite = !(on && eff < 1);
         skinMaterial.needsUpdate = true;
+        if (referenceMesh && referenceMesh.material) {
+          referenceMesh.material.opacity = on ? 0.18 : 0.28;
+        }
       };
+      syncSkinOpacity = applySkin;
       // Which bones are drawn in the mesh, and which skeleton the DRR is made from.
       const applySkeleton = () => {
         const skel = skeletonMode === "skel" && skelLayer;
@@ -1155,20 +1264,63 @@
       const showCtOffset = () => {
         ctOffsetM = Number(ctOffsetInput.value);
         const mm = Math.round(Math.abs(ctOffsetM) * 1000);
+        const negLabel = ctPlane === "sagittal" ? "R" : ctPlane === "axial" ? "sup." : "ant.";
+        const posLabel = ctPlane === "sagittal" ? "L" : ctPlane === "axial" ? "inf." : "post.";
         document.querySelector("#anaCtOffsetValue").textContent =
-          mm + " mm " + (ctOffsetM < 0 ? "ant." : "post.");
+          mm + " mm " + (ctOffsetM < 0 ? negLabel : posLabel);
+        markImagingDirty();
       };
       ctOffsetInput.addEventListener("input", showCtOffset);
       showCtOffset();
-      document.querySelector("#anaXray").addEventListener("change", (e) => setXray(e.target.checked));
-      document.querySelector("#anaCt").addEventListener("change", (e) => setCt(e.target.checked));
+      const ctPlaneSelect = document.querySelector("#anaCtPlane");
+      if (ctPlaneSelect) {
+        ctPlaneSelect.addEventListener("change", (e) => {
+          ctPlane = e.target.value;
+          if (ctPlane === "axial") {
+            ctOffsetInput.min = "-0.38"; ctOffsetInput.max = "0.38"; ctOffsetInput.value = "0.0";
+          } else if (ctPlane === "sagittal") {
+            ctOffsetInput.min = "-0.18"; ctOffsetInput.max = "0.18"; ctOffsetInput.value = "0.0";
+          } else {
+            ctOffsetInput.min = "-0.16"; ctOffsetInput.max = "0.10"; ctOffsetInput.value = "-0.05";
+          }
+          dropImagingReferences();
+          showCtOffset();
+        });
+      }
+      const ctPlane3DBox = document.querySelector("#anaCtPlane3D");
+      if (ctPlane3DBox) ctPlane3DBox.addEventListener("change", (e) => { showCtPlane3D = e.target.checked; markImagingDirty(); });
+      document.querySelector("#anaXray").addEventListener("change", (e) => { setXray(e.target.checked); markImagingDirty(); });
+      document.querySelector("#anaCt").addEventListener("change", (e) => { setCt(e.target.checked); markImagingDirty(); });
+      const drrSoftBox = document.querySelector("#anaDrrSoft");
+      if (drrSoftBox) drrSoftBox.addEventListener("change", (e) => {
+        drrSoftOn = e.target.checked;
+        for (const v of Object.values(xrayViews)) v.setSoftTissue(drrSoftOn);
+        dropImagingReferences();
+      });
+      const drrInvertBtn = document.querySelector("#anaDrrInvert");
+      if (drrInvertBtn) drrInvertBtn.addEventListener("click", () => {
+        drrInvert = !drrInvert;
+        drrInvertBtn.classList.toggle("active", drrInvert);
+        for (const v of Object.values(xrayViews)) v.setInvert(drrInvert);
+        if (ctVolView) ctVolView.setInvert(drrInvert);
+        markImagingDirty();
+      });
+      for (const btn of document.querySelectorAll("#drrQuickRow button[data-yaw]")) {
+        btn.addEventListener("click", () => {
+          drrOrbit.yaw = Number(btn.dataset.yaw); drrOrbit.pitch = 0;
+          dropImagingReferences();
+        });
+      }
       const ctSourceSelect = document.querySelector("#anaCtSource");
       if (ctSourceSelect) {
         ctSourceSelect.addEventListener("change", (e) => {
           ctSource = e.target.value;
           setCt(document.querySelector("#anaCt").checked);
+          markImagingDirty();
         });
-        document.querySelector("#anaCtBody").addEventListener("change", (e) => { ctBodyAligned = e.target.checked; });
+        document.querySelector("#anaCtBody").addEventListener("change", (e) => { ctBodyAligned = e.target.checked; markImagingDirty(); });
+        const ctSlabSelect = document.querySelector("#anaCtSlab");
+        if (ctSlabSelect) ctSlabSelect.addEventListener("change", (e) => { ctSlabM = Number(e.target.value); markImagingDirty(); });
         const drrSelect = document.querySelector("#anaDrrSource");
         drrSource = drrSelect.value;
         drrSelect.addEventListener("change", (e) => {
@@ -1177,12 +1329,14 @@
           if (ctVolView) ctVolView.clearReference("drr");
           setXray(document.querySelector("#anaXray").checked);
           setCt(document.querySelector("#anaCt").checked);
+          markImagingDirty();
         });
         const blendInput = document.querySelector("#anaDrrBlend");
         const showBlend = () => {
           drrBlend = Number(blendInput.value);
           document.querySelector("#anaDrrBlendValue").textContent =
             drrBlend <= 0 ? "CT only" : drrBlend >= 1 ? "bones only" : Math.round(drrBlend * 100) + "%";
+          markImagingDirty();
         };
         blendInput.addEventListener("input", showBlend);
         drrSelect.addEventListener("change", showBlend);
@@ -1191,25 +1345,45 @@
         if (petBox) petBox.addEventListener("change", (e) => {
           petOn = e.target.checked;
           if (ensureCtVolView()) ctVolView.setPet(petOn);
+          markImagingDirty();
         });
         document.querySelector("#anaCtWindow").addEventListener("change", (e) => {
           if (ctVolView) ctVolView.setWindow(...CT_WINDOWS[e.target.value]);
+          markImagingDirty();
         });
       }
       document.querySelector("#anaSkeleton").value = skeletonMode;
       document.querySelector("#anaSkeleton").addEventListener("change", (e) => {
         skeletonMode = e.target.value;
         applySkeleton();
+        markImagingDirty();
       });
       setXray(true);
       setCt(true);
       applySkeleton();
       const eachLayer = (fn) => { fn(anatomyLayer); if (skelLayer) fn(skelLayer); };
+      const applyMethodStage = (stage) => {
+        const jointsBox = document.querySelector("#anaJoints");
+        if (stage === "v2") {
+          eachLayer((l) => { l.spine = "skin"; l.useJoints = false; l.jointRules = false; });
+          if (jointsBox) jointsBox.checked = false;
+        } else if (stage === "v3") {
+          eachLayer((l) => { l.spine = "skin"; l.useJoints = false; l.jointRules = true; });
+          if (jointsBox) jointsBox.checked = false;
+        } else {
+          eachLayer((l) => { l.spine = "physio"; l.useJoints = true; l.jointRules = true; });
+          if (jointsBox) jointsBox.checked = true;
+        }
+        if (latestRigInput) rigUpdate(latestRigInput);
+      };
+      document.querySelector("#anaMethod").addEventListener("change", (e) => applyMethodStage(e.target.value));
       document.querySelector("#anaJoints").addEventListener("change", (e) => {
         eachLayer((layer) => { layer.useJoints = e.target.checked; });
+        if (latestRigInput) rigUpdate(latestRigInput);
       });
       document.querySelector("#anaScale").addEventListener("change", (e) => {
         eachLayer((layer) => { layer.bodyScale = e.target.checked; });
+        if (latestRigInput) rigUpdate(latestRigInput);
       });
       document.querySelector("#anaPredict").addEventListener("change", (e) => {
         predictRig = e.target.checked;
@@ -1229,37 +1403,86 @@
         });
         startJawTracking(jawStatus);
       }
+      document.querySelector("#anaDepthEnable").addEventListener("change", (e) => {
+        setDepthFeaturesEnabled(e.target.checked, true);
+      });
       document.querySelector("#anaCloud").addEventListener("change", (e) => setCloud(e.target.checked));
       document.querySelector("#anaCloudPerson").addEventListener("change", (e) => { cloudPersonOnly = e.target.checked; });
-      if (boltCamera) {
-        // The webcam is the Femto Bolt: the depth fit is what this set-up is for, so it starts switched on. If the depth
-        // camera cannot be opened the server says why and the model's own mesh is shown, as without it.
-        depthFuse = true;
-        document.querySelector("#anaFuse").checked = true;
-        sendDepthConfig();
-      }
       document.querySelector("#anaFuse").addEventListener("change", (e) => {
-        depthFuse = e.target.checked;
+        depthFuse = e.target.checked && depthFeaturesOn;
         if (!depthFuse) { depthScale = 1; fitStats.n = 0; fitStats.last = 0; document.querySelector("#anaFuseStatus").textContent = ""; }
         sendDepthConfig();
       });
       placeControls(panel);
+      applyDepthUI();
     }
 
     /*
-     * Depth point cloud of a Femto Bolt (server: depth/cloud.py, GET /cloud). Points arrive in the Bolt's colour-camera frame
-     * (x right, y down, z forward, mm); the 3-D view's camera space is that frame with y and z flipped, which is also where
-     * the mesh is placed, so the cloud and the mesh share a space when the page's webcam is the Bolt's colour camera. The
-     * cloud is metric and the mesh's distance is an estimate from the picture, so they need not coincide.
+     * Depth point cloud of a Femto Bolt (server: depth/cloud.py, GET /cloud).
+     * Can be completely turned off & hidden for webcam-only (non-Bolt) demos.
      */
     let cloudOn = false, cloudObject = null, cloudSeq = 0;
-    // Depth fusion (server: depth/live.py). The server measures ONE number, how much bigger and farther the body really is than
-    // the picture alone suggested; the mesh is scaled about the camera by it. Only meaningful when the webcam is the Bolt.
     let boltCamera = false, depthFuse = false, depthScale = 1;
+    let depthServerAllowed = true, depthSdkPresent = false;
+    let depthFeaturesOn = false;
+    try {
+      const savedDepth = localStorage.getItem("demoDepthEnable");
+      if (savedDepth !== null) depthFeaturesOn = savedDepth === "1";
+    } catch (e) { /* ignore storage restrictions */ }
+
+    function setDepthFeaturesEnabled(on, byUser = false) {
+      depthFeaturesOn = Boolean(on) && depthServerAllowed;
+      if (byUser) {
+        try { localStorage.setItem("demoDepthEnable", depthFeaturesOn ? "1" : "0"); } catch (e) {}
+      }
+      if (!depthFeaturesOn) {
+        depthFuse = false; depthScale = 1; cloudPersonOnly = false;
+        setCloud(false);
+        fitStats.n = 0; fitStats.last = 0;
+        for (const id of ["anaCloud", "anaCloudPerson", "anaFuse"]) {
+          const el = document.querySelector("#" + id);
+          if (el) el.checked = false;
+        }
+        for (const id of ["anaCloudStatus", "anaFuseStatus"]) {
+          const el = document.querySelector("#" + id);
+          if (el) el.textContent = "";
+        }
+      } else if (boltCamera) {
+        const fuse = document.querySelector("#anaFuse");
+        depthFuse = true;
+        if (fuse) fuse.checked = true;
+      }
+      applyDepthUI();
+      sendDepthConfig();
+    }
+
+    function applyDepthUI() {
+      const master = document.querySelector("#anaDepthEnable");
+      const note = document.querySelector("#anaDepthStatus");
+      if (master) {
+        master.checked = depthFeaturesOn && depthServerAllowed;
+        master.disabled = !depthServerAllowed;
+      }
+      if (note) {
+        note.textContent = !depthServerAllowed ? "(off: webcam-only server)" : (!depthFeaturesOn ? "(off)" : "");
+      }
+      for (const id of ["anaCloud", "anaCloudPerson", "anaFuse"]) {
+        const el = document.querySelector("#" + id);
+        if (!el) continue;
+        el.disabled = !depthFeaturesOn;
+        const row = el.closest(".anaRow");
+        if (row) row.style.display = depthFeaturesOn ? "" : "none";
+      }
+    }
 
     function sendDepthConfig() {
       if (streamSocket && streamSocket.readyState === WebSocket.OPEN) {
-        streamSocket.send(JSON.stringify({ type: "config", action: "set_depth", fusion: depthFuse, bolt: boltCamera }));
+        streamSocket.send(JSON.stringify({
+          type: "config",
+          action: "set_depth",
+          fusion: depthFuse && depthFeaturesOn,
+          bolt: boltCamera && depthFeaturesOn
+        }));
       }
     }
 
@@ -1551,7 +1774,7 @@
       document.addEventListener("click", () => { for (const m of menus) { m.pop.hidden = true; m.button.setAttribute("aria-expanded", "false"); } });
 
       const notes = [...panel.querySelectorAll(".anaNote")], groups = panel.querySelector("#anaGroups");
-      addStrip(drrFigure, [row("anaDrrBlend"), row("anaZoomTrack")]);
+      addStrip(drrFigure, [panel.querySelector("#drrQuickRow"), row("anaDrrBlend"), row("anaZoomTrack")]);
       document.querySelector("#anaZoomTrack").addEventListener("change", (e) => {
         imgView.tracked = e.target.checked; imgView.box = null; imgView.panX = 0; imgView.panY = 0;
         dropImagingReferences();
@@ -1560,20 +1783,22 @@
         const button = document.createElement("button");
         button.type = "button"; button.className = "viewMaxButton"; button.textContent = "\u2922";
         button.title = "Maximise: swap this picture with the 3-D view"; button.setAttribute("aria-label", button.title);
-        button.addEventListener("click", (e) => { e.stopPropagation(); toggleMaximise(figure); });
+        button.addEventListener("click", (e) => { e.stopPropagation(); toggleMaximise(figure); markImagingDirty(); });
         figure.append(button);
       }
-      addMenu(drrFigure, "DRR options", [row("anaDrrSource")], "right");
-      addStrip(ctFigure, [row("anaPet"), row("anaCtOffset")]);
-      addMenu(ctFigure, "CT options", [row("anaSubject"), row("anaCtSource"), row("anaCtWindow"), row("anaCtBody")], "right");
+      addMenu(drrFigure, "DRR options", [row("anaDrrSource"), row("anaDrrSoft")], "right");
+      addStrip(ctFigure, [row("anaCtPlane"), row("anaPet"), row("anaCtOffset")]);
+      addMenu(ctFigure, "CT options", [row("anaSubject"), row("anaCtSource"), row("anaCtWindow"), row("anaCtSlab"), row("anaCtBody"), row("anaCtPlane3D")], "right");
       const subjectSelect = document.querySelector("#anaSubject");
       if (subjectSelect) subjectSelect.addEventListener("change", (e) => {       // another reference CT: load the page with it
         const q = new URLSearchParams(window.location.search); q.set("ct", e.target.value);
         window.location.search = q.toString();
       });
       addMenu(document.getElementById("mesh"), "3-D view and anatomy", [
-        row("anaEnable"), row("anaSkeleton"), row("anaSkin"), row("anaOpacity"), row("anaCloud"), row("anaCloudPerson"), row("anaFuse"), row("anaXray"), row("anaCt"),
-        row("anaJaw"), row("anaJoints"), row("anaScale"), row("anaPredict"), notes[0], groups, notes[1],
+        row("anaEnable"), row("anaSkeleton"), row("anaMethod"), row("anaSkin"), row("anaOpacity"),
+        row("anaXray"), row("anaCt"), row("anaJaw"), row("anaJoints"), row("anaScale"), row("anaPredict"),
+        row("anaDepthEnable"), row("anaCloud"), row("anaCloudPerson"), row("anaFuse"),
+        notes[0], groups, notes[1],
       ], "left");
       panel.style.display = "none";
       window.requestAnimationFrame(resizeRenderer);
@@ -1692,7 +1917,7 @@
         alpha: false
       });
 
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
       renderer.setSize(
         meshView.clientWidth,
         meshView.clientHeight
@@ -1741,7 +1966,10 @@
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
       renderer.setSize(width, height);
+      markImagingDirty();
     }
+
+    let serverCalibrationFrames = 15;
 
     async function loadTopology() {
       const response = await fetch("/topology");
@@ -1757,6 +1985,24 @@
       if (!topology.ready) {
         throw new Error("Estimator is not ready");
       }
+
+      serverCalibrationFrames = Number(topology.calibration_frames || 15);
+      depthServerAllowed = topology.depth !== false;
+      depthSdkPresent = Boolean(topology.depth_sdk);
+      const savedDepth = (() => { try { return localStorage.getItem("demoDepthEnable"); } catch (e) { return null; } })();
+      const forceBolt = new URLSearchParams(window.location.search).get("bolt") === "1";
+      const wantDepth = depthServerAllowed && (forceBolt || (savedDepth !== null ? savedDepth === "1" : (depthSdkPresent && boltCamera)));
+      setDepthFeaturesEnabled(wantDepth, false);
+
+      fetch("/status").then((r) => (r.ok ? r.json() : null)).then((st) => {
+        const cfgEl = document.getElementById("serverConfig");
+        if (st && cfgEl) {
+          const modeLabel = st.use_depth === false ? "Webcam-only (no Bolt)" : (st.depth_sdk ? "Depth SDK ready" : "Webcam mode");
+          cfgEl.innerHTML =
+            (st.img_size || 384) + " model input · YOLO11m-Pose" + (st.track_box ? " (box-tracked)" : "") + "<br>" +
+            (st.gpu || "GPU") + " · WebSocket · " + modeLabel;
+        }
+      }).catch(() => {});
 
       const geometry = new THREE.BufferGeometry();
 
@@ -2021,162 +2267,126 @@
       );
     }
 
-    function updateMeshRegionColors() {
+    let liveColorArray = null;
+    const DEV_COL_ZERO = new THREE.Color(0x10d988);
+    const DEV_COL_GREEN = new THREE.Color(0x22e566);
+    const DEV_COL_AMBER = new THREE.Color(0xffb81c);
+    const DEV_COL_RED = new THREE.Color(0xff2438);
+    const DEV_COL_UNAVAIL = new THREE.Color(0x64748b);
+    const DEV_COL_BG = new THREE.Color(0x1f2630);
+    const TMP_TINT = new THREE.Color();
+
+    function writeDeviationRgb(out, offset, deviationMm, toleranceMm) {
+      const ratio = deviationMm / Math.max(toleranceMm, 1e-6);
+      let c0, c1, f;
+      if (ratio <= 0.8) {
+        c0 = DEV_COL_ZERO; c1 = DEV_COL_GREEN;
+        f = Math.max(0, ratio / 0.8);
+      } else if (ratio <= 1.0) {
+        c0 = DEV_COL_GREEN; c1 = DEV_COL_AMBER;
+        f = (ratio - 0.8) / 0.2;
+      } else {
+        c0 = DEV_COL_AMBER; c1 = DEV_COL_RED;
+        f = Math.min(1, (ratio - 1.0) / 0.8);
+      }
+      out[offset] = c0.r + (c1.r - c0.r) * f;
+      out[offset + 1] = c0.g + (c1.g - c0.g) * f;
+      out[offset + 2] = c0.b + (c1.b - c0.b) * f;
+    }
+
+    function deviationLinearColor(ratio, out = TMP_TINT) {
+      if (ratio <= 0.8) {
+        out.copy(DEV_COL_GREEN);
+      } else if (ratio <= 1.0) {
+        out.copy(DEV_COL_GREEN).lerp(DEV_COL_AMBER, (ratio - 0.8) / 0.2);
+      } else {
+        out.copy(DEV_COL_AMBER).lerp(DEV_COL_RED, Math.min(1, (ratio - 1.0) / 0.8));
+      }
+      return out;
+    }
+
+    function structureMatchesRegions(s, regionSet) {
+      if (regionSet.has("fullBody")) return true;
+      const c = s.centroid;
+      if (!c) return false;
+      const ny = -c[1] / 1.727, nx = Math.abs(c[0]) / 0.72;
+      if (regionSet.has("head") && nx <= 0.25 && ny >= 0.80) return true;
+      if (regionSet.has("upperChest") && nx <= 0.48 && ny >= 0.65 && ny < 0.85) return true;
+      if (regionSet.has("thorax") && nx <= 0.48 && ny >= 0.53 && ny < 0.76) return true;
+      if (regionSet.has("torso") && nx <= 0.45 && ny >= 0.34 && ny <= 0.85) return true;
+      if (regionSet.has("abdomen") && nx <= 0.45 && ny >= 0.40 && ny < 0.58) return true;
+      if (regionSet.has("pelvis") && nx <= 0.40 && ny >= 0.30 && ny < 0.56) return true;
+      return false;
+    }
+
+    function applySkeletonAlignmentTint(ratioOrNull) {
+      const hasRef = ratioOrNull !== null && Number.isFinite(ratioOrNull) && referenceVertices;
+      if (!hasRef) {
+        if (anatomyLayer) anatomyLayer.setAlignmentTint(null);
+        if (skelLayer) skelLayer.setAlignmentTint(null);
+        return;
+      }
+      const col = deviationLinearColor(ratioOrNull);
+      const regionSet = new Set(getSelectedRegionNames());
+      const matcher = (s) => structureMatchesRegions(s, regionSet);
+      if (anatomyLayer) anatomyLayer.setAlignmentTint(col, matcher);
+      if (skelLayer) skelLayer.setAlignmentTint(col, matcher);
+    }
+
+    function updateMeshRegionColors(refreshReference = false) {
       if (!anatomicalRegions) {
         return;
       }
 
-      const selectedIndices =
-        getSelectedRegionIndices();
+      const selectedIndices = getSelectedRegionIndices();
+      const selected = new Set(selectedIndices);
 
-      const selected =
-        new Set(selectedIndices);
+      if (bodyMesh && latestVertices) {
+        const vertexCount = latestVertices.length / 3;
+        if (!liveColorArray || liveColorArray.length !== vertexCount * 3) {
+          liveColorArray = new Float32Array(vertexCount * 3);
+          bodyMesh.geometry.setAttribute("color", new THREE.BufferAttribute(liveColorArray, 3));
+        }
 
-      /*
-       * Live mesh:
-       *
-       * Selected vertices receive an independent color based
-       * on their displacement from the corresponding reference
-       * vertex in camera-relative world coordinates.
-       *
-       * Unselected vertices remain gray.
-       */
-      if (
-        bodyMesh &&
-        latestVertices
-      ) {
-        const vertexCount =
-          latestVertices.length / 3;
-
-        const liveColors =
-          new Float32Array(vertexCount * 3);
-
-        const unselectedColor =
-          new THREE.Color(0x4b5563);
-
-        const unavailableColor =
-          new THREE.Color(0x8a8f98);
-
-        const toleranceMm =
-          Number(translationTolerance.value);
-
+        const toleranceMm = Number(translationTolerance.value);
         const canCalculateDeviation =
           referenceVertices &&
-          referenceVertices.length ===
-            latestVertices.length &&
+          referenceVertices.length === latestVertices.length &&
           referencePredCamT &&
           latestPredCamT;
 
-        for (
-          let vertexIndex = 0;
-          vertexIndex < vertexCount;
-          vertexIndex++
-        ) {
-          const offset = vertexIndex * 3;
-          let color = unselectedColor;
+        const dtx = canCalculateDeviation ? latestPredCamT[0] - referencePredCamT[0] : 0;
+        const dty = canCalculateDeviation ? latestPredCamT[1] - referencePredCamT[1] : 0;
+        const dtz = canCalculateDeviation ? latestPredCamT[2] - referencePredCamT[2] : 0;
 
+        for (let vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++) {
+          const offset = vertexIndex * 3;
           if (selected.has(vertexIndex)) {
             if (canCalculateDeviation) {
-              /*
-               * MHR local vertex position plus pred_cam_t gives
-               * the camera-relative world position.
-               *
-               * Distance is invariant to the later OpenCV-to-
-               * Three.js axis sign conversion.
-               */
-              const liveX =
-                latestVertices[offset] +
-                latestPredCamT[0];
-
-              const liveY =
-                latestVertices[offset + 1] +
-                latestPredCamT[1];
-
-              const liveZ =
-                latestVertices[offset + 2] +
-                latestPredCamT[2];
-
-              const referenceX =
-                referenceVertices[offset] +
-                referencePredCamT[0];
-
-              const referenceY =
-                referenceVertices[offset + 1] +
-                referencePredCamT[1];
-
-              const referenceZ =
-                referenceVertices[offset + 2] +
-                referencePredCamT[2];
-
-              const dx = liveX - referenceX;
-              const dy = liveY - referenceY;
-              const dz = liveZ - referenceZ;
-
-              const deviationMm =
-                Math.hypot(dx, dy, dz) * 1000;
-
-              color = deviationColorHex(
-                deviationMm,
-                toleranceMm
-              );
+              const dx = (latestVertices[offset] - referenceVertices[offset]) + dtx;
+              const dy = (latestVertices[offset + 1] - referenceVertices[offset + 1]) + dty;
+              const dz = (latestVertices[offset + 2] - referenceVertices[offset + 2]) + dtz;
+              writeDeviationRgb(liveColorArray, offset, Math.hypot(dx, dy, dz) * 1000, toleranceMm);
             } else {
-              color = unavailableColor;
+              liveColorArray[offset] = DEV_COL_UNAVAIL.r; liveColorArray[offset + 1] = DEV_COL_UNAVAIL.g; liveColorArray[offset + 2] = DEV_COL_UNAVAIL.b;
             }
+          } else {
+            liveColorArray[offset] = DEV_COL_BG.r; liveColorArray[offset + 1] = DEV_COL_BG.g; liveColorArray[offset + 2] = DEV_COL_BG.b;
           }
-
-          liveColors[offset] = color.r;
-          liveColors[offset + 1] = color.g;
-          liveColors[offset + 2] = color.b;
         }
 
-        bodyMesh.geometry.setAttribute(
-          "color",
-          new THREE.BufferAttribute(
-            liveColors,
-            3
-          )
-        );
-
-        bodyMesh.geometry.attributes.color
-          .needsUpdate = true;
-
-        bodyMesh.material.vertexColors = true;
-        bodyMesh.material.color.setHex(0xffffff);
-        bodyMesh.material.needsUpdate = true;
+        bodyMesh.geometry.attributes.color.needsUpdate = true;
+        if (!bodyMesh.material.vertexColors) {
+          bodyMesh.material.vertexColors = true;
+          bodyMesh.material.color.setHex(0xffffff);
+          bodyMesh.material.needsUpdate = true;
+        }
       }
 
-      /*
-       * Reference mesh:
-       *
-       * Selected reference region remains cyan.
-       * Unselected reference anatomy remains blue-gray.
-       */
-      if (
-        referenceMesh &&
-        referenceVertices
-      ) {
-        const referenceColors =
-          makeVertexColors(
-            referenceVertices,
-            selectedIndices,
-            0x35d5ff,
-            0x334155
-          );
-
-        referenceMesh.geometry.setAttribute(
-          "color",
-          new THREE.BufferAttribute(
-            referenceColors,
-            3
-          )
-        );
-
-        referenceMesh.geometry.attributes.color
-          .needsUpdate = true;
-
-        referenceMesh.material.vertexColors = true;
-        referenceMesh.material.color.setHex(0xffffff);
-        referenceMesh.material.needsUpdate = true;
+      if (refreshReference && referenceMesh && referenceVertices) {
+        const referenceColors = makeVertexColors(referenceVertices, selectedIndices, 0xdbeafe, 0x1e293b);
+        referenceMesh.geometry.setAttribute("color", new THREE.BufferAttribute(referenceColors, 3));
+        referenceMesh.geometry.attributes.color.needsUpdate = true;
       }
     }
 
@@ -2204,7 +2414,7 @@
         color: 0xffffff,
         vertexColors: true,
         transparent: true,
-        opacity: 0.42,
+        opacity: anatomyShown ? 0.18 : 0.28,
         wireframe: true,
         depthWrite: false,
         side: THREE.DoubleSide
@@ -2218,7 +2428,7 @@
       referenceMesh.renderOrder = 2;
 
       scene.add(referenceMesh);
-      updateMeshRegionColors();
+      updateMeshRegionColors(true);
     }
 
     function calculateReferenceRmsMm(live, reference) {
@@ -2924,6 +3134,7 @@
         !latestPredCamT
       ) {
         bodyMesh.material.color.setHex(0x4aa3ff);
+        applySkeletonAlignmentTint(null);
         return;
       }
 
@@ -3057,13 +3268,7 @@
       const alignmentRatio =
         magnitudeMm / translationToleranceMm;
 
-      if (alignmentRatio <= 0.8) {
-        updateMeshRegionColors(0x39d98a);
-      } else if (alignmentRatio <= 1.0) {
-        updateMeshRegionColors(0xffbf3f);
-      } else {
-        updateMeshRegionColors(0xff4d5e);
-      }
+      updateMeshRegionColors(false);
 
       /*
        * Estimate rotation from corresponding vertices in the
@@ -3080,6 +3285,7 @@
 
       const clinicalAngles =
         rotationMatrixToClinicalAngles(rotationMatrix);
+      let rotRatio = 0;
 
       if (clinicalAngles) {
         const yawDeg =
@@ -3102,6 +3308,7 @@
 
         const rotationToleranceDeg =
           Number(rotationTolerance.value);
+        rotRatio = Math.max(Math.abs(yawDeg), Math.abs(pitchDeg), Math.abs(rollDeg)) / Math.max(rotationToleranceDeg, 1e-6);
 
         trackingYaw.textContent =
           formatSignedDegrees(yawDeg);
@@ -3150,6 +3357,7 @@
         trackingRoll.textContent = "--";
       }
 
+      applySkeletonAlignmentTint(Math.max(alignmentRatio, rotRatio));
       updateOverallTrackingStatus();
     }
 
@@ -3191,8 +3399,8 @@
        * Recalculate geometry bounds only for viewer framing.
        * Bounds no longer determine bodyMesh.position.
        */
+      geometry.computeVertexNormals();
       if (!meshFramed) {
-        geometry.computeVertexNormals();
         geometry.computeBoundingBox();
         geometry.computeBoundingSphere();
 
@@ -3420,7 +3628,7 @@
       }
 
       if (action === "recalibrate") {
-        message.frames = 30;
+        message.frames = serverCalibrationFrames;
       }
 
       streamSocket.send(JSON.stringify(message));
@@ -3429,11 +3637,13 @@
     function updateCalibrationStatus(metadata) {
       const calibrated = Boolean(metadata.calibrated);
       const samples = Number(metadata.calibration_samples || 0);
+      const targetFrames = Number(metadata.calibration_frames || serverCalibrationFrames || 15);
+      serverCalibrationFrames = targetFrames;
 
       calibrationStatus.textContent =
         calibrated
           ? "Calibration: ready (" + samples + " samples)"
-          : "Calibration: collecting " + samples + " / 30";
+          : "Calibration: collecting " + samples + " / " + targetFrames;
 
       if (metadata.inference_mode) {
         inferenceModeSelect.value = metadata.inference_mode;
@@ -3487,6 +3697,12 @@
           if (typeof event.data === "string") {
             const metadata = JSON.parse(event.data);
 
+            if (metadata.superseded) {
+              stopButton.onclick();
+              status.textContent = "Paused: demo opened in another browser tab";
+              return;
+            }
+
             if (metadata.fitted) {                 // a mesh fitted to the depth is coming: its data is the next message
               pendingFitMetadata = metadata;
               return;
@@ -3498,7 +3714,7 @@
                 "Inference error: " + metadata.error;
 
               if (running) {
-                window.setTimeout(sendFrame, 0);
+                soon(sendFrame);
               }
               return;
             }
@@ -3527,9 +3743,10 @@
               );
 
               status.textContent = "No person detected";
+              markImagingDirty();
 
               if (running) {
-                window.setTimeout(sendFrame, 0);
+                soon(sendFrame);
               }
 
               return;
@@ -3546,7 +3763,7 @@
               recordLatency("inference", metadata.inference_ms);
               lastModelInferenceMs = metadata.inference_ms;
               uploadBusy = false;
-              if (running) window.setTimeout(sendFrame, 0);
+              if (running) soon(sendFrame);
               return;
             }
             pendingMeshMetadata = metadata;
@@ -3640,11 +3857,16 @@
           uploadBusy = false;
 
           if (running) {
-            window.setTimeout(sendFrame, 0);
+            soon(sendFrame);
           }
         };
       });
     }
+
+    // MessageChannel avoids Chrome's 1 Hz timer/toBlob throttling when the window is screen-shared or unfocused.
+    const soonChannel = new MessageChannel(), soonQueue = [];
+    soonChannel.port1.onmessage = () => { const fn = soonQueue.shift(); if (fn) fn(); };
+    function soon(fn) { soonQueue.push(fn); soonChannel.port2.postMessage(0); }
 
     async function sendFrame() {
       if (
@@ -3660,9 +3882,9 @@
       uploadBusy = true;
       const captureTimestampMs = Date.now();
 
-      capture.width = 640;
+      capture.width = 512;
       capture.height = Math.round(
-        640 * video.videoHeight / video.videoWidth
+        512 * video.videoHeight / video.videoWidth
       );
 
       context.drawImage(
@@ -3676,14 +3898,15 @@
       try {
         const encodeStartMs = performance.now();
 
-        const blob = await new Promise(resolve => {
-          capture.toBlob(resolve, "image/jpeg", 0.80);
-        });
+        const dataUrl = capture.toDataURL("image/jpeg", 0.80);
+        const raw = atob(dataUrl.slice(dataUrl.indexOf(",") + 1));
+        const blob = new Uint8Array(raw.length);
+        for (let k = 0; k < raw.length; k++) blob[k] = raw.charCodeAt(k);
 
         const encodeMs =
           performance.now() - encodeStartMs;
 
-        if (!blob) {
+        if (blob.length < 100) {
           throw new Error("JPEG encoding failed");
         }
 
@@ -3702,7 +3925,7 @@
           "WebSocket frame error: " + error.message;
 
         if (running) {
-          window.setTimeout(sendFrame, 0);
+          soon(sendFrame);
         }
       }
     }
@@ -3834,6 +4057,7 @@
       );
 
       createReferenceMesh(referenceVertices);
+      syncSkinOpacity();
       updateLiveMeshAlignmentColor(latestVertices);
 
       referenceCapturedAt =
@@ -3848,8 +4072,7 @@
     };
 
     clearReferenceButton.onclick = () => {
-      for (const v of Object.values(xrayViews)) v.clearReference();
-      if (ctVolView) ctVolView.clearReference();
+      dropImagingReferences();
       referenceVertices = null;
       referencePredCamT = null;
       referenceCapturedAt = null;
@@ -3858,8 +4081,12 @@
       removeReferenceMesh();
 
       if (bodyMesh && bodyMesh.material) {
+        bodyMesh.material.vertexColors = false;
         bodyMesh.material.color.setHex(0x4aa3ff);
+        bodyMesh.material.needsUpdate = true;
       }
+      applySkeletonAlignmentTint(null);
+      syncSkinOpacity();
 
       referenceStatus.textContent =
         "No reference captured";
@@ -3902,10 +4129,12 @@
         latestVertices &&
         referenceVertices
       ) {
+        if (referenceMesh) updateMeshRegionColors(true);
         updateLiveMeshAlignmentColor(latestVertices);
       } else {
-        updateMeshRegionColors();
+        updateMeshRegionColors(true);
       }
+      markImagingDirty();
     }
 
     for (const input of trackingRegionInputs) {
@@ -3965,7 +4194,7 @@
     recalibrateButton.onclick = () => {
       intrinsicsModeSelect.value = "dynamic";
       calibrationStatus.textContent =
-        "Calibration: collecting 0 / 30";
+        "Calibration: collecting 0 / " + serverCalibrationFrames;
       sendRuntimeConfig("recalibrate");
     };
 
@@ -3982,8 +4211,7 @@
 
     resetMeshCamera.onclick = () => {
       insetCentreCam = null;
-      if (xrayView) xrayView.clearReference();
-      if (ctVolView) ctVolView.clearReference();
+      dropImagingReferences();
       meshFramed = false;
     };
 
@@ -4064,21 +4292,50 @@
       }
     }
 
-    button.onclick = () => startSession("Camera", "webcam", async () => {
-      // A Femto Bolt's colour camera is preferred when there is one: the depth point cloud is in its frame. (Camera names are
-      // only readable once the page has been allowed to use a camera, so the very first start may use the default one.)
-      const wanted = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    async function refreshCameraList(activeDeviceId = "") {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices || !cameraSelect) return;
       try {
-        const bolt = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "videoinput" && /femto|orbbec/i.test(d.label));
-        if (bolt) wanted.deviceId = { exact: bolt.deviceId };
-      } catch (error) { /* default camera */ }
-      mediaStream = await navigator.mediaDevices.getUserMedia({ video: wanted, audio: false });
-      boltCamera = /femto|orbbec/i.test((mediaStream.getVideoTracks()[0] || {}).label || "")
-        || new URLSearchParams(window.location.search).get("bolt") === "1";      // ?bolt=1: for replaying a Bolt recording
+        const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+        const prev = activeDeviceId || cameraSelect.value;
+        cameraSelect.innerHTML = '<option value="">Default webcam</option>' +
+          cams.map((d, idx) => '<option value="' + d.deviceId + '">' + (d.label || ("Camera " + (idx + 1))) + '</option>').join("");
+        if (prev && cams.some((d) => d.deviceId === prev)) cameraSelect.value = prev;
+        cameraSelect.style.display = cams.length > 1 ? "" : "none";
+      } catch (e) { /* ignore enumeration errors before permission */ }
+    }
+    refreshCameraList();
+    if (cameraSelect) {
+      cameraSelect.addEventListener("change", () => {
+        if (running && sourceLabel === "Camera") {
+          stopButton.onclick();
+          button.onclick();
+        }
+      });
+    }
 
-      video.loop = false;
-      video.srcObject = mediaStream;
-    });
+    button.onclick = () => {
+      const pickedId = cameraSelect ? cameraSelect.value : "";
+      startSession("Camera", "webcam:" + (pickedId || "auto"), async () => {
+        const wanted = { width: { ideal: 1280 }, height: { ideal: 720 } };
+        if (pickedId) {
+          wanted.deviceId = { exact: pickedId };
+        } else if (depthFeaturesOn && depthServerAllowed) {
+          try {
+            const bolt = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "videoinput" && /femto|orbbec/i.test(d.label));
+            if (bolt) wanted.deviceId = { exact: bolt.deviceId };
+          } catch (error) { /* default camera */ }
+        }
+        mediaStream = await navigator.mediaDevices.getUserMedia({ video: wanted, audio: false });
+        const track = mediaStream.getVideoTracks()[0] || {};
+        const settings = track.getSettings ? track.getSettings() : {};
+        await refreshCameraList(settings.deviceId || pickedId);
+        boltCamera = /femto|orbbec/i.test(track.label || "")
+          || new URLSearchParams(window.location.search).get("bolt") === "1";
+
+        video.loop = false;
+        video.srcObject = mediaStream;
+      });
+    };
 
     videoButton.onclick = () => {
       videoFileInput.value = "";
@@ -4823,8 +5080,6 @@
   }
 </style>
 
-</body>
-</html>
 <style>
   #controls {
     display: grid;
@@ -5502,5 +5757,16 @@
   }
   #secondaryView #imagingView figure.maximised canvas { border: 0; }
   #secondaryView #imagingView figure.miniMesh { cursor: pointer; }
+  .miniViewBtn {
+    padding: 2px 6px; font-size: 11px; line-height: 1.2; color: #ddd; background: #262626;
+    border: 1px solid #555; border-radius: 3px; cursor: pointer;
+  }
+  .miniViewBtn:hover { background: #383838; }
+  .miniViewBtn.active { color: #0b1620; background: #35d5ff; border-color: #35d5ff; font-weight: 700; }
+  .viewStrip select {
+    padding: 1px 4px; font-size: 11px; color: #eee; background: #222; border: 1px solid #555; border-radius: 3px;
+  }
 </style>
+</body>
+</html>
 

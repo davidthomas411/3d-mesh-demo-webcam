@@ -64,25 +64,39 @@ export class CtSliceView {
     this.layer.ctActive = on;
   }
 
-  // Front-to-back position (raw frame z, front is -z) of the anchor bone in its current pose.
-  anchorZ() {
-    if (!this.anchor) return 0;
-    const a = this.anchor.mesh.geometry.attributes.position.array;
-    let z = 0;
-    for (let i = 2; i < a.length; i += 3) z += a[i];
-    return z / (a.length / 3);
+  // Position [x, y, z] of the anchor bone in its current pose.
+  anchorPos() {
+    if (!this.anchor) return [0, -1.27, 0];
+    const a = this.anchor.mesh.geometry.attributes.position.array, n = a.length / 3;
+    if (!n) return [0, -1.27, 0];
+    let x = 0, y = 0, z = 0;
+    for (let i = 0; i < a.length; i += 3) { x += a[i]; y += a[i + 1]; z += a[i + 2]; }
+    return [x / n, y / n, z / n];
   }
+  anchorZ() { return this.anchorPos()[2]; }
 
-  // centre: [x, y] of the picture centre (raw MHR frame, metres). offsetM: slice position relative to the anchor bone, negative = anterior.
-  render(centre = [0, -1.3], offsetM = -0.05, viewport = null) {
-    const { THREE, renderer, cam } = this, z0 = this.anchorZ() + offsetM;
+  // centre: [x, y, z] of the picture centre (raw MHR frame, metres). offsetM: slice position relative to the anchor bone.
+  render(centre = [0, -1.3, 0], offsetM = -0.05, viewport = null, plane = "coronal") {
+    const { THREE, renderer, cam } = this, ap = this.anchorPos();
     if (!this.skinWindingKnown) {                          // the skin's triangle winding is only known once a mesh has arrived
       const v = signedVolume(this.skinGeometry);
       if (Math.abs(v) > 1e-6) { const s = v > 0 ? 1 : -1; this.skinMats[0].uniforms.uV.value = s * SOFT; this.skinMats[1].uniforms.uV.value = -s * SOFT; this.skinWindingKnown = true; }
     }
-    cam.up.set(0, -1, 0);                                  // MHR y points down
-    cam.left = -this.half; cam.right = this.half; cam.top = this.half; cam.bottom = -this.half;      // the extent may change (zoom)
-    cam.position.set(centre[0], centre[1], z0); cam.lookAt(centre[0], centre[1], z0 + 1);   // from the front, looking back; near plane = slice plane
+    const h = plane === "axial" ? this.half * 0.62 : this.half;
+    cam.left = -h; cam.right = h; cam.top = h; cam.bottom = -h;
+    if (plane === "sagittal") {
+      const x0 = ap[0] + offsetM, cz = centre[2] || ap[2];
+      cam.up.set(0, -1, 0);
+      cam.position.set(x0, centre[1], cz); cam.lookAt(x0 - 1, centre[1], cz);
+    } else if (plane === "axial") {
+      const y0 = ap[1] + offsetM, cz = centre[2] || ap[2];
+      cam.up.set(0, 0, -1);
+      cam.position.set(centre[0], y0, cz); cam.lookAt(centre[0], y0 - 1, cz);
+    } else {
+      const z0 = ap[2] + offsetM;
+      cam.up.set(0, -1, 0);                                // MHR y points down
+      cam.position.set(centre[0], centre[1], z0); cam.lookAt(centre[0], centre[1], z0 + 1);
+    }
     cam.updateProjectionMatrix(); cam.updateMatrixWorld();
     const prev = renderer.getRenderTarget(), pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(), autoClear = renderer.autoClear;
     renderer.setRenderTarget(this.target); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.autoClear = false;

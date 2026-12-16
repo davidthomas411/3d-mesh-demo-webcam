@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import importlib.util
 import json
 import os
 import threading
@@ -24,6 +25,13 @@ YOLO_PATH = os.environ.get("YOLO_PATH", "checkpoints/yolo/yolo11m-pose.pt")
 TRACK_BOX = os.environ.get("TRACK_BOX", "0") == "1"
 DETECT_EVERY = int(os.environ.get("DETECT_EVERY", "30"))
 QUIET = os.environ.get("QUIET", "0") == "1"
+# USE_DEPTH=0 (or --no-depth): never open the depth camera, point cloud, or depth-fit worker.
+USE_DEPTH = os.environ.get("USE_DEPTH", "1") == "1"
+DEPTH_OFF_REASON = "depth is switched off (USE_DEPTH=0 / webcam-only mode)"
+HAS_DEPTH_SDK = (
+    importlib.util.find_spec("pyorbbecsdk") is not None
+    or bool(os.environ.get("CLOUD_REPLAY"))
+)
 
 if QUIET:
     # upstream empties the CUDA cache on every frame; with one model and fixed shapes that only costs time
@@ -120,7 +128,7 @@ last_inference_seconds = None
 last_error = None
 estimator_ready = False
 faces = None
-FOCAL_CALIBRATION_FRAMES = 30
+FOCAL_CALIBRATION_FRAMES = int(os.environ.get("CALIBRATION_FRAMES", "15"))
 
 # Focal calibration belongs to a camera, so it is kept per stream (per WebSocket connection, or "http" for the
 # POST /frame route): two browsers, or a webcam and a video file, no longer share one median.
@@ -144,7 +152,7 @@ def calibration_for(owner):
 runtime_config = {
     "inference_mode": "body",
     "intrinsics_mode": "fixed",
-    "calibration_frames": 30,
+    "calibration_frames": FOCAL_CALIBRATION_FRAMES,
 }
 
 
@@ -152,6 +160,61 @@ def to_numpy(value):
     if isinstance(value, torch.Tensor):
         return value.detach().float().cpu().numpy()
     return np.asarray(value)
+
+
+def _pin_local_moge_cache():
+    """Use cached MoGe model.pt snapshots directly when present (upstream Ruicheng/moge-2-vits-normal
+    removed model.pt from its 'main' branch HEAD, causing hf_hub_download to 404 even when cached).
+    On a fresh machine without cache, fall back to the last working Hugging Face revision."""
+    import glob
+    try:
+        import tools.build_fov_estimator as bfe
+    except Exception:
+        return
+    hf_hub = os.environ.get(
+        "HUGGINGFACE_HUB_CACHE",
+        os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub"),
+    )
+    pinned_revs = {
+        "Ruicheng/moge-2-vits-normal": "26b477f41595707c5db6770294c0d1721e8ed4ed",
+        "Ruicheng/moge-2-vitl-normal": "cb0e8bbd6b1e243589717c78e750b1bc5e96136b",
+    }
+    for key, repo_id in list(getattr(bfe, "MOGE_MODELS", {}).items()):
+        if os.path.exists(repo_id):
+            continue
+        cache_dir = os.path.join(hf_hub, "models--" + repo_id.replace("/", "--"), "snapshots", "*", "model.pt")
+        matches = sorted(glob.glob(cache_dir))
+        if matches:
+            bfe.MOGE_MODELS[key] = matches[-1]
+            print(f"Using cached MoGe checkpoint ({key}): {matches[-1]}", flush=True)
+        elif repo_id in pinned_revs:
+            try:
+                from huggingface_hub import hf_hub_download
+                local_pt = hf_hub_download(repo_id=repo_id, repo_type="model", filename="model.pt", revision=pinned_revs[repo_id])
+                bfe.MOGE_MODELS[key] = local_pt
+            except Exception:
+                pass
+
+
+def _regularize_mhr_neck(est):
+    """Remove SAM-3D-Body's positive neck-stretch bias and damp close-up monocular neck/torso elongation.
+    Because head_pose runs inside every iterative decoder layer, camera translation and 2D keypoints stay self-consistent."""
+    model = getattr(est, "model", None)
+    if model is None:
+        return
+    with torch.no_grad():
+        for attr in ("head_pose", "head_pose_hand"):
+            hp = getattr(model, attr, None)
+            if hp is None or not hasattr(hp, "scale_mean") or not hasattr(hp, "scale_comps"):
+                continue
+            if hp.scale_mean.numel() >= 10 and hp.scale_comps.shape[-1] >= 10:
+                # Index 4 = scale_neck_length (MHR param 140): checkpoint mean +0.19 adds +18 mm bias and overshoots when seated.
+                # -0.14 (~104 mm shoulder-to-cranium pivot) matches adult CT cervical anatomy; damp PCA variance by 5x.
+                hp.scale_mean.data[4] = -0.14
+                hp.scale_comps.data[:, 4] *= 0.20
+                # Index 3 = scale_spine_length (MHR param 139): damp off-screen lower-torso stretch when seated at a webcam.
+                hp.scale_mean.data[3] = 0.04
+                hp.scale_comps.data[:, 3] *= 0.45
 
 
 def inference_worker():
@@ -169,15 +232,23 @@ def inference_worker():
 
     print("Loading persistent Fast SAM 3D Body estimator...", flush=True)
 
-    estimator = build_default_estimator(
-        image_size=MODEL_IMG_SIZE,
-        yolo_model_path=YOLO_PATH,
-        fov_model_size="s",
-        fov_resolution_level=0,
-        fov_fixed_size=512,
-        fov_fast_mode=True,
-    )
+    try:
+        _pin_local_moge_cache()
+        estimator = build_default_estimator(
+            image_size=MODEL_IMG_SIZE,
+            yolo_model_path=YOLO_PATH,
+            fov_model_size="s",
+            fov_resolution_level=0,
+            fov_fixed_size=512,
+            fov_fast_mode=True,
+        )
+    except Exception as exc:
+        with state_lock:
+            last_error = f"Startup failed ({type(exc).__name__}): {exc}"
+        print(f"ESTIMATOR_LOAD_ERROR: {last_error}", flush=True)
+        raise
 
+    _regularize_mhr_neck(estimator)
     if getattr(estimator, "detector", None) is not None:
         single_person_detector(estimator.detector)
     faces = np.asarray(estimator.faces, dtype=np.int32)
@@ -436,7 +507,7 @@ def inference_worker():
                 # for working on the mesh's placement offline (tools/analyse_depth_recording.py).
                 try:
                     cam = active_cam_intrinsics
-                    dframe = get_cloud().get()
+                    dframe = get_cloud().get() if USE_DEPTH else None
                     recording["frames"].append({
                         "jpeg": bytes(jpeg_bytes), "verts": vertices.astype(np.float32),
                         "cam_t": to_numpy(outputs[0]["pred_cam_t"]).reshape(-1).astype(np.float32),
@@ -559,7 +630,6 @@ def receive_frame():
 
     server_receive_ns = time.perf_counter_ns()
     server_receive_wall_ms = time.time() * 1000
-    server_receive_wall_ms = time.time() * 1000
     jpeg_bytes = request.get_data(cache=False)
     client_timestamp_ms = request.headers.get("X-Capture-Timestamp-Ms", "")
     encode_ms = request.headers.get("X-Encode-Ms", "0")
@@ -581,7 +651,7 @@ def receive_frame():
         completed = mesh_condition.wait_for(
             lambda: (
                 latest_mesh is not None
-                and latest_mesh["source_frame_id"] == accepted_frame_id
+                and latest_mesh["source_frame_id"] >= accepted_frame_id
             ),
             timeout=30.0,
         )
@@ -590,6 +660,13 @@ def receive_frame():
             return Response("Inference timeout", status=504)
 
         current = latest_mesh
+
+    if current.get("no_person", False):
+        response = Response(status=204)
+        response.headers["X-Frame-Id"] = str(accepted_frame_id)
+        response.headers["X-Mesh-Id"] = str(current["mesh_id"])
+        response.headers["X-No-Person"] = "1"
+        return response
 
     response = Response(
         current["vertices"].astype("<f4", copy=False).tobytes(),
@@ -617,6 +694,9 @@ def topology():
 
     return jsonify({
         "ready": True,
+        "depth": USE_DEPTH,
+        "depth_sdk": HAS_DEPTH_SDK,
+        "calibration_frames": FOCAL_CALIBRATION_FRAMES,
         "vertex_count": 18439,
         "faces": faces.reshape(-1).tolist(),
     })
@@ -631,7 +711,7 @@ def mesh():
         error = last_error
         inference_seconds = last_inference_seconds
 
-    if current is None or current["mesh_id"] <= requested_id:
+    if current is None or current["mesh_id"] <= requested_id or current.get("no_person", False):
         return Response(status=204)
 
     payload = current["vertices"].astype("<f4", copy=False).tobytes()
@@ -703,6 +783,8 @@ def status():
             "inference_seconds": last_inference_seconds,
             "error": last_error,
             "img_size": MODEL_IMG_SIZE,
+            "use_depth": USE_DEPTH,
+            "depth_sdk": HAS_DEPTH_SDK,
             "track_box": TRACK_BOX,
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         })
@@ -735,6 +817,7 @@ def get_cloud():
 
 
 live_fit = None
+stream_active = None  # newest active WebSocket client; older tabs are cleanly notified to stop
 
 
 def get_live_fit():
@@ -757,6 +840,8 @@ def cloud():
     """Latest Femto Bolt depth image: uint16 millimetres, little-endian, row by row (depth/cloud.py). 204 while there is nothing
     newer than ?after=SEQ, 503 with the reason when the camera or its SDK is not available. Capture runs only while this is
     polled. The page turns it into points with /cloud/calibration and /cloud/rays."""
+    if not USE_DEPTH:
+        return jsonify({"error": DEPTH_OFF_REASON}), 503
     item = get_cloud().get()
     if cloud_source.error:
         return jsonify({"error": cloud_source.error}), 503
@@ -807,7 +892,8 @@ def record():
     n = request.args.get("frames")
     if n is not None and recording["left"] == 0:
         name = "".join(ch for ch in request.args.get("name", time.strftime("rec_%Y%m%d_%H%M%S")) if ch.isalnum() or ch in "_-")
-        get_cloud().get()                                      # depth camera on
+        if USE_DEPTH:
+            get_cloud().get()                                  # depth camera on
         recording.update(left=max(1, min(int(n), 600)), frames=[], error=None, saved=None,
                          path=os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "recordings", name + ".npz")))
     return jsonify({k: recording[k] for k in ("left", "path", "error", "saved")} | {"captured": len(recording["frames"])})
@@ -816,6 +902,8 @@ def record():
 @app.get("/cloud/calibration")
 def cloud_calibration():
     """Depth image size, depth-to-colour extrinsics (R row-major, t in mm) and colour intrinsics as fractions of the picture."""
+    if not USE_DEPTH:
+        return jsonify({"error": DEPTH_OFF_REASON}), 503
     get_cloud().get()
     if cloud_source.error:
         return jsonify({"error": cloud_source.error}), 503
@@ -838,8 +926,10 @@ def stream_socket(ws):
     global latest_frame_owner
     global frame_id
     global dropped_frames
+    global stream_active
 
     owner = id(ws)
+    stream_active = owner
     ws_lock = threading.Lock()                    # a mesh is two messages (description, then data): never interleave them
     closed = threading.Event()
 
@@ -877,7 +967,8 @@ def stream_socket(ws):
             except Exception:
                 return
 
-    threading.Thread(target=push_fitted, name="push-fitted", daemon=True).start()
+    if USE_DEPTH:
+        threading.Thread(target=push_fitted, name="push-fitted", daemon=True).start()
 
     while True:
         try:
@@ -889,6 +980,17 @@ def stream_socket(ws):
             closed.set()
             with state_lock:
                 calibrations.pop(owner, None)     # the stream is gone, and so is its camera
+            break
+
+        if stream_active != owner:
+            try:
+                with ws_lock:
+                    ws.send(json.dumps({"superseded": True}))
+            except Exception:
+                pass
+            closed.set()
+            with state_lock:
+                calibrations.pop(owner, None)
             break
 
         try:
@@ -917,8 +1019,8 @@ def stream_socket(ws):
                         calibration["fixed_when_ready"] = False
 
                     elif action == "set_depth":
-                        calibration["depth_fusion"] = bool(metadata.get("fusion"))
-                        bolt = bool(metadata.get("bolt"))
+                        calibration["depth_fusion"] = USE_DEPTH and bool(metadata.get("fusion"))
+                        bolt = USE_DEPTH and bool(metadata.get("bolt"))
                         if not bolt and calibration.get("factory"):
                             calibration["cam"] = None; calibration["history"].clear(); calibration["factory"] = False
                         calibration["bolt"] = bolt
@@ -933,7 +1035,7 @@ def stream_socket(ws):
                         calibration["mode"] = "dynamic"
                         calibration["fixed_when_ready"] = True
                         calibration["frames"] = int(
-                            metadata.get("frames", 30)
+                            metadata.get("frames", FOCAL_CALIBRATION_FRAMES)
                         )
 
                     else:
@@ -969,6 +1071,7 @@ def stream_socket(ws):
                 continue
 
             server_receive_ns = time.perf_counter_ns()
+            server_receive_wall_ms = time.time() * 1000.0
             client_timestamp_ms = str(
                 metadata.get("capture_timestamp_ms", "")
             )
@@ -986,7 +1089,7 @@ def stream_socket(ws):
                     client_timestamp_ms,
                     encode_ms,
                     server_receive_ns,
-                    0.0,
+                    server_receive_wall_ms,
                     jpeg_bytes,
                 )
                 latest_frame_owner = owner
@@ -996,12 +1099,26 @@ def stream_socket(ws):
             with mesh_condition:
                 completed = mesh_condition.wait_for(
                     lambda: (
-                        latest_mesh is not None
-                        and latest_mesh["source_frame_id"]
-                        == accepted_frame_id
+                        stream_active != owner
+                        or (
+                            latest_mesh is not None
+                            and latest_mesh["source_frame_id"]
+                            >= accepted_frame_id
+                        )
                     ),
                     timeout=30.0,
                 )
+
+                if stream_active != owner:
+                    try:
+                        with ws_lock:
+                            ws.send(json.dumps({"superseded": True}))
+                    except Exception:
+                        pass
+                    closed.set()
+                    with state_lock:
+                        calibrations.pop(owner, None)
+                    break
 
                 if not completed:
                     with ws_lock:
@@ -1089,9 +1206,12 @@ depth_fusion_args = {}
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--depth", default=None, help="femto | recorded:<file.npz>")
+    parser.add_argument("--no-depth", action="store_true", help="disable depth camera and point cloud features")
     parser.add_argument("--cloth-mm", type=float, default=0.0, help="gown/blanket thickness for depth ICP")
     cli = parser.parse_args()
-    if cli.depth:
+    if cli.no_depth:
+        USE_DEPTH = False
+    if cli.depth and USE_DEPTH:
         _setup_depth(cli.depth)
         depth_fusion_args["cloth_mm"] = cli.cloth_mm
     worker = threading.Thread(target=inference_worker, daemon=True)
