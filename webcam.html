@@ -114,10 +114,13 @@
     <select id="cameraSelect" title="Select webcam device" style="padding:8px 10px;font-size:13px;background:#222;color:#eee;border:1px solid #555;border-radius:4px;max-width:230px;">
       <option value="">Default webcam</option>
     </select>
-    <label id="blurBgWrap" title="Blur room background on webcam display (does not affect 3D inference)" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;font-size:13px;background:#222;color:#eee;border:1px solid #555;border-radius:4px;cursor:pointer;user-select:none;">
-      <input id="blurBg" type="checkbox" style="margin:0;accent-color:#35d5ff;">
-      <span>Blur background</span>
-    </label>
+    <div id="blurBgWrap" title="Studio portrait background blur on webcam display (raw unblurred frames still go to 3D inference)" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;font-size:13px;background:#222;color:#eee;border:1px solid #555;border-radius:4px;user-select:none;">
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;">
+        <input id="blurBg" type="checkbox" style="margin:0;accent-color:#35d5ff;">
+        <span>Blur background</span>
+      </label>
+      <input id="blurBgStrength" type="range" min="0.25" max="1" step="0.05" value="0.72" title="Background blur depth" hidden style="width:60px;margin:0 0 0 2px;accent-color:#35d5ff;cursor:pointer;">
+    </div>
     <button id="startVideo" type="button">Use a video file</button>
     <input id="videoFile" type="file" accept="video/*" hidden>
     <button id="stop" disabled>Stop</button>
@@ -490,6 +493,7 @@
     const button = document.getElementById("start");
     const cameraSelect = document.getElementById("cameraSelect");
     const blurBgCheckbox = document.getElementById("blurBg");
+    const blurBgStrengthInput = document.getElementById("blurBgStrength");
     const blurBgWrap = document.getElementById("blurBgWrap");
     const stopButton = document.getElementById("stop");
     const restartReplayButton = document.getElementById("restartReplay");
@@ -1071,21 +1075,41 @@
     let blurBgOn = (() => {
       try { return localStorage.getItem("demoBlurBg") === "1"; } catch (e) { return false; }
     })();
+    let blurStrength = (() => {
+      try {
+        const v = parseFloat(localStorage.getItem("demoBlurStrength"));
+        return Number.isFinite(v) ? Math.max(0.25, Math.min(1.0, v)) : 0.72;
+      } catch (e) { return 0.72; }
+    })();
     let imageSegmenter = null;
     let imageSegmenterPromise = null;
     let imageSegmenterFailed = false;
-    let blurLoopTimer = 0;
+    let segModelName = "loading";
+    let blurRafId = 0;
+    let blurRvfcId = 0;
+    let blurUseRvfc = false;
     let blurLastTs = 0;
+    let blurLastSegMs = 0;
+    let segBusy = false;
+    let blurLastVideoTime = -1;
+    let hasNeuralMask = false;
+
+    const SEG_SIZE = 256;
     const blurInputCanvas = document.createElement("canvas");
+    blurInputCanvas.width = SEG_SIZE;
+    blurInputCanvas.height = SEG_SIZE;
     const blurInputCtx = blurInputCanvas.getContext("2d", { willReadFrequently: true });
-    const blurMaskCanvas = document.createElement("canvas");
-    const blurMaskCtx = blurMaskCanvas.getContext("2d");
-    const blurSmallCanvas = document.createElement("canvas");
-    const blurSmallCtx = blurSmallCanvas.getContext("2d");
-    const blurPersonCanvas = document.createElement("canvas");
-    const blurPersonCtx = blurPersonCanvas.getContext("2d");
-    const blurOutCtx = videoBlurCanvas.getContext("2d");
-    let blurMaskImageData = null;
+
+    let segNextCrop = { u0: 0, v0: 0, u1: 1, v1: 1 };
+    let prevMaskCrop = { u0: 0, v0: 0, u1: 1, v1: 1 };
+    let maskUploadedCrop = { u0: 0, v0: 0, u1: 1, v1: 1 };
+    let prevMaskFloat = new Float32Array(SEG_SIZE * SEG_SIZE);
+    let nextMaskFloat = new Float32Array(SEG_SIZE * SEG_SIZE);
+    const maskBytes = new Uint8Array(SEG_SIZE * SEG_SIZE);
+    let maskDirty = false;
+
+    // 2D fallback state (only used if WebGL2 is unavailable)
+    let fallback2dSmall = null, fallback2dPerson = null, fallback2dMask = null;
 
     async function ensureImageSegmenter() {
       if (isReplayTab) return null;
@@ -1095,19 +1119,37 @@
         imageSegmenterPromise = (async () => {
           try {
             const { vision, files } = await ensureVisionFileset();
-            imageSegmenter = await vision.ImageSegmenter.createFromOptions(files, {
-              baseOptions: {
-                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
-                delegate: "CPU"
+            const candidates = [
+              {
+                name: "selfie_multiclass_256x256",
+                url: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
+                delegates: ["GPU", "CPU"]
               },
-              runningMode: "VIDEO",
-              outputCategoryMask: false,
-              outputConfidenceMasks: true
-            });
-            return imageSegmenter;
+              {
+                name: "selfie_segmenter_landscape",
+                url: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter_landscape/float16/latest/selfie_segmenter_landscape.tflite",
+                delegates: ["GPU", "CPU"]
+              }
+            ];
+            for (const c of candidates) {
+              for (const delegate of c.delegates) {
+                try {
+                  imageSegmenter = await vision.ImageSegmenter.createFromOptions(files, {
+                    baseOptions: { modelAssetPath: c.url, delegate },
+                    runningMode: "VIDEO",
+                    outputCategoryMask: false,
+                    outputConfidenceMasks: true
+                  });
+                  segModelName = c.name + ":" + delegate;
+                  return imageSegmenter;
+                } catch (e) { /* try next delegate/model */ }
+              }
+            }
+            throw new Error("All portrait segmentation delegates failed");
           } catch (err) {
-            console.warn("Background blur segmenter fallback to mesh mask:", err);
+            console.warn("Portrait segmentation fallback to silhouette mask:", err);
             imageSegmenterFailed = true;
+            segModelName = "fallback";
             return null;
           }
         })();
@@ -1115,132 +1157,610 @@
       return imageSegmenterPromise;
     }
 
-    function drawFallbackMeshMask(mw, mh, vw, vh) {
-      blurMaskCtx.clearRect(0, 0, mw, mh);
-      if (!latestVertices || !latestPredCamT) {
-        // Soft center oval before first mesh arrives
-        blurMaskCtx.fillStyle = "rgba(255,255,255,0.95)";
-        blurMaskCtx.beginPath();
-        blurMaskCtx.ellipse(mw * 0.5, mh * 0.58, mw * 0.22, mh * 0.40, 0, 0, Math.PI * 2);
-        blurMaskCtx.fill();
-        return;
-      }
-      const f = Number(window.lastKnownFocal || 0) || Math.max(vw, vh) * 0.9;
-      const scale = mw / vw;
-      const cx = mw * 0.5, cy = mh * 0.5;
-      const tx = latestPredCamT[0], ty = latestPredCamT[1], tz = latestPredCamT[2];
-      const rad = Math.max(8, Math.round(mw * 0.045));
-      blurMaskCtx.fillStyle = "rgba(255,255,255,1)";
-      blurMaskCtx.beginPath();
-      for (let i = 0; i < latestVertices.length; i += 36) {
-        const z = latestVertices[i + 2] + tz;
-        if (z <= 0.1) continue;
-        const px = (f * (latestVertices[i] + tx) / z + vw * 0.5) * scale;
-        const py = (f * (latestVertices[i + 1] + ty) / z + vh * 0.5) * scale;
-        if (px >= -rad && px <= mw + rad && py >= -rad && py <= mh + rad) {
-          blurMaskCtx.moveTo(px + rad, py);
-          blurMaskCtx.arc(px, py, rad, 0, Math.PI * 2);
+    function fillFallbackMaskBytes(vw, vh) {
+      const c = fallback2dMask || (fallback2dMask = document.createElement("canvas"));
+      if (c.width !== SEG_SIZE || c.height !== SEG_SIZE) { c.width = SEG_SIZE; c.height = SEG_SIZE; }
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.clearRect(0, 0, SEG_SIZE, SEG_SIZE);
+      ctx.fillStyle = "#fff";
+      ctx.filter = "blur(8px)";
+      if (latestVertices && latestPredCamT && vw > 0 && vh > 0) {
+        const f = Number(window.lastKnownFocal || 0) || Math.max(vw, vh) * 0.9;
+        const sx = SEG_SIZE / vw, sy = SEG_SIZE / vh;
+        const tx = latestPredCamT[0], ty = latestPredCamT[1], tz = latestPredCamT[2];
+        const rad = Math.max(10, Math.round(SEG_SIZE * 0.055));
+        ctx.beginPath();
+        for (let i = 0; i < latestVertices.length; i += 36) {
+          const z = latestVertices[i + 2] + tz;
+          if (z <= 0.1) continue;
+          const px = (f * (latestVertices[i] + tx) / z + vw * 0.5) * sx;
+          const py = (f * (latestVertices[i + 1] + ty) / z + vh * 0.5) * sy;
+          ctx.moveTo(px + rad, py);
+          ctx.arc(px, py, rad, 0, Math.PI * 2);
         }
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.ellipse(SEG_SIZE * 0.5, SEG_SIZE * 0.60, SEG_SIZE * 0.22, SEG_SIZE * 0.38, 0, 0, Math.PI * 2);
+        ctx.fill();
       }
-      blurMaskCtx.fill();
+      ctx.filter = "none";
+      const d = ctx.getImageData(0, 0, SEG_SIZE, SEG_SIZE).data;
+      for (let i = 0; i < SEG_SIZE * SEG_SIZE; i++) maskBytes[i] = d[i * 4 + 3];
+      maskUploadedCrop = { u0: 0, v0: 0, u1: 1, v1: 1 };
+      maskDirty = true;
     }
 
-    function renderBlurFrame() {
+    function samplePrevMask(u, v) {
+      const pu0 = prevMaskCrop.u0, pv0 = prevMaskCrop.v0;
+      const pw = prevMaskCrop.u1 - pu0, ph = prevMaskCrop.v1 - pv0;
+      if (pw <= 1e-4 || ph <= 1e-4) return 0;
+      const fx = ((u - pu0) / pw) * (SEG_SIZE - 1);
+      const fy = ((v - pv0) / ph) * (SEG_SIZE - 1);
+      if (fx < 0 || fx > SEG_SIZE - 1 || fy < 0 || fy > SEG_SIZE - 1) return 0;
+      const x0 = Math.floor(fx), y0 = Math.floor(fy);
+      const x1 = Math.min(SEG_SIZE - 1, x0 + 1), y1 = Math.min(SEG_SIZE - 1, y0 + 1);
+      const tx = fx - x0, ty = fy - y0;
+      const row0 = y0 * SEG_SIZE, row1 = y1 * SEG_SIZE;
+      const v00 = prevMaskFloat[row0 + x0], v10 = prevMaskFloat[row0 + x1];
+      const v01 = prevMaskFloat[row1 + x0], v11 = prevMaskFloat[row1 + x1];
+      return (v00 + tx * (v10 - v00)) * (1 - ty) + (v01 + tx * (v11 - v01)) * ty;
+    }
+
+    function runSegmentationStep(nowMs) {
+      if (!imageSegmenter || !blurInputCtx || segBusy) return;
+      if (nowMs - blurLastSegMs < 28) return; // up to ~35 Hz segmentation while rendering compositing at full camera FPS
+      const vw = video.videoWidth, vh = video.videoHeight;
+      if (!vw || !vh) return;
+      segBusy = true;
+      blurLastSegMs = nowMs;
+
+      const usedCrop = { ...segNextCrop };
+      const cw = Math.max(0.25, usedCrop.u1 - usedCrop.u0);
+      const ch = Math.max(0.25, usedCrop.v1 - usedCrop.v0);
+      blurInputCtx.drawImage(video, usedCrop.u0 * vw, usedCrop.v0 * vh, cw * vw, ch * vh, 0, 0, SEG_SIZE, SEG_SIZE);
+      blurLastTs = Math.max(blurLastTs + 1, Math.floor(nowMs));
+
+      const consumeSeg = (seg) => {
+        const masks = seg && seg.confidenceMasks;
+        if (!masks || !masks.length) return;
+        const isMulticlass = masks.length >= 2;
+        const rawArr = masks[0].getAsFloat32Array();
+        const n = Math.min(rawArr.length, SEG_SIZE * SEG_SIZE);
+        if (n < SEG_SIZE * 4) return;
+
+        // Determine polarity: for multiclass mask[0] is background; for 1-mask verify corners vs center
+        let bgFirst = isMulticlass;
+        if (!isMulticlass) {
+          const corner = 0.5 * (rawArr[2] + rawArr[SEG_SIZE - 3]);
+          const center = rawArr[Math.floor(SEG_SIZE * 0.62) * SEG_SIZE + Math.floor(SEG_SIZE * 0.5)];
+          bgFirst = corner > center + 0.15;
+        }
+
+        let minX = SEG_SIZE, maxX = -1, minY = SEG_SIZE, maxY = -1, fgCount = 0;
+        const seedPrev = !hasNeuralMask;
+        for (let y = 0; y < SEG_SIZE; y++) {
+          const vFull = usedCrop.v0 + (y / (SEG_SIZE - 1)) * ch;
+          const row = y * SEG_SIZE;
+          for (let x = 0; x < SEG_SIZE; x++) {
+            const idx = row + x;
+            const fg = bgFirst ? (1.0 - rawArr[idx]) : rawArr[idx];
+            let sm = fg;
+            if (!seedPrev) {
+              const uFull = usedCrop.u0 + (x / (SEG_SIZE - 1)) * cw;
+              const prevFg = samplePrevMask(uFull, vFull);
+              const diff = Math.abs(fg - prevFg);
+              // Motion-adaptive temporal hysteresis: rock-solid still edges, zero ghosting during motion
+              const k = diff <= 0.10 ? 0.22 : diff >= 0.34 ? 0.88 : 0.22 + ((diff - 0.10) / 0.24) * 0.66;
+              sm = prevFg + k * (fg - prevFg);
+            }
+            nextMaskFloat[idx] = sm;
+            maskBytes[idx] = sm <= 0 ? 0 : sm >= 1 ? 255 : Math.round(sm * 255);
+            if (sm > 0.45) {
+              fgCount++;
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+
+        const swap = prevMaskFloat;
+        prevMaskFloat = nextMaskFloat;
+        nextMaskFloat = swap;
+        prevMaskCrop = usedCrop;
+        maskUploadedCrop = usedCrop;
+        hasNeuralMask = true;
+        maskDirty = true;
+
+        // Update smart person-centered ROI crop for 2x-2.5x higher detail on hair/shoulders
+        const frac = fgCount / n;
+        if (frac > 0.012 && frac < 0.85 && maxX > minX && maxY > minY) {
+          let u0 = usedCrop.u0 + (minX / (SEG_SIZE - 1)) * cw;
+          let u1 = usedCrop.u0 + (maxX / (SEG_SIZE - 1)) * cw;
+          let v0 = usedCrop.v0 + (minY / (SEG_SIZE - 1)) * ch;
+          let v1 = usedCrop.v0 + (maxY / (SEG_SIZE - 1)) * ch;
+          const bw = u1 - u0, bh = v1 - v0;
+          const padU = Math.max(0.16, bw * 0.55), padV = Math.max(0.15, bh * 0.45);
+          u0 = Math.max(0, u0 - padU);
+          u1 = Math.min(1, u1 + padU);
+          v0 = Math.max(0, v0 - padV);
+          v1 = v1 > 0.82 ? 1.0 : Math.min(1, v1 + padV);
+          if (u1 - u0 < 0.50) {
+            const cu = 0.5 * (u0 + u1);
+            u0 = Math.max(0, cu - 0.25); u1 = Math.min(1, u0 + 0.50); u0 = Math.max(0, u1 - 0.50);
+          }
+          if (v1 - v0 < 0.62) {
+            const cv = 0.5 * (v0 + v1);
+            v0 = Math.max(0, cv - 0.31); v1 = Math.min(1, v0 + 0.62); v0 = Math.max(0, v1 - 0.62);
+          }
+          const lerp = 0.14;
+          // Immediate outward safety margin if person touches an active crop boundary
+          if (minX <= 6 && usedCrop.u0 > 0) segNextCrop.u0 = Math.max(0, usedCrop.u0 - 0.12);
+          else segNextCrop.u0 += (u0 - segNextCrop.u0) * lerp;
+          if (maxX >= SEG_SIZE - 7 && usedCrop.u1 < 1) segNextCrop.u1 = Math.min(1, usedCrop.u1 + 0.12);
+          else segNextCrop.u1 += (u1 - segNextCrop.u1) * lerp;
+          if (minY <= 6 && usedCrop.v0 > 0) segNextCrop.v0 = Math.max(0, usedCrop.v0 - 0.10);
+          else segNextCrop.v0 += (v0 - segNextCrop.v0) * lerp;
+          if (maxY >= SEG_SIZE - 7 && usedCrop.v1 < 1) segNextCrop.v1 = Math.min(1, usedCrop.v1 + 0.12);
+          else segNextCrop.v1 += (v1 - segNextCrop.v1) * lerp;
+        } else if (frac <= 0.012) {
+          segNextCrop.u0 += (0 - segNextCrop.u0) * 0.35;
+          segNextCrop.v0 += (0 - segNextCrop.v0) * 0.35;
+          segNextCrop.u1 += (1 - segNextCrop.u1) * 0.35;
+          segNextCrop.v1 += (1 - segNextCrop.v1) * 0.35;
+        }
+      };
+
+      try {
+        let handled = false;
+        const res = imageSegmenter.segmentForVideo(blurInputCanvas, blurLastTs, (out) => {
+          handled = true;
+          consumeSeg(out);
+        });
+        if (!handled && res) {
+          consumeSeg(res);
+          if (typeof res.close === "function") res.close();
+        }
+      } catch (err) {
+        /* keep latest valid mask if a single frame glitches */
+      } finally {
+        segBusy = false;
+      }
+    }
+
+    // ---- Studio Full-HD WebGL2 Portrait Bokeh Pipeline ----
+    let gl = null, glFailed = false, glState = null;
+    let blurVW = 0, blurVH = 0;
+
+    function initBlurWebGL() {
+      if (glState) return glState;
+      if (glFailed) return null;
+      gl = videoBlurCanvas.getContext("webgl2", {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: true
+      });
+      if (!gl) {
+        glFailed = true;
+        return null;
+      }
+
+      const compileShader = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          const msg = gl.getShaderInfoLog(sh);
+          gl.deleteShader(sh);
+          throw new Error("WebGL2 blur shader compile failed: " + msg);
+        }
+        return sh;
+      };
+      const linkProg = (vsSrc, fsSrc) => {
+        const p = gl.createProgram();
+        const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+        const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+        gl.attachShader(p, vs);
+        gl.attachShader(p, fs);
+        gl.linkProgram(p);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+          const msg = gl.getProgramInfoLog(p);
+          gl.deleteProgram(p);
+          throw new Error("WebGL2 blur program link failed: " + msg);
+        }
+        return p;
+      };
+
+      const VS = `#version 300 es
+precision highp float;
+uniform float uFlipY;
+out vec2 vUv;
+void main() {
+  float x = gl_VertexID == 1 ? 3.0 : -1.0;
+  float y = gl_VertexID == 2 ? 3.0 : -1.0;
+  vUv = vec2(0.5 * x + 0.5, uFlipY > 0.5 ? 0.5 - 0.5 * y : 0.5 * y + 0.5);
+  gl_Position = vec4(x, y, 0.0, 1.0);
+}`;
+
+      const JB_HELPER = `
+float maskAtUv(vec2 uv) {
+  vec2 span = max(uCrop.zw - uCrop.xy, vec2(1e-4));
+  vec2 mUv = (uv - uCrop.xy) / span;
+  if (mUv.x <= 0.0 || mUv.x >= 1.0 || mUv.y <= 0.0 || mUv.y >= 1.0) return 0.0;
+  float fadeX = (uCrop.x > 0.002 ? smoothstep(0.0, 0.04, mUv.x) : 1.0)
+              * (uCrop.z < 0.998 ? smoothstep(0.0, 0.04, 1.0 - mUv.x) : 1.0);
+  float fadeY = (uCrop.y > 0.002 ? smoothstep(0.0, 0.04, mUv.y) : 1.0)
+              * (uCrop.w < 0.998 ? smoothstep(0.0, 0.04, 1.0 - mUv.y) : 1.0);
+  return texture(uMask, mUv).r * fadeX * fadeY;
+}
+float jointBilateralAlpha(vec2 uv, vec3 centerRgb) {
+  float m0 = maskAtUv(uv);
+  if (m0 <= 0.015 || m0 >= 0.985) return m0 <= 0.015 ? 0.0 : 1.0;
+  vec2 texelStep = 2.5 / max(uVideoSize, vec2(64.0));
+  float cl = dot(centerRgb, vec3(0.299, 0.587, 0.114));
+  float inv2SigmaR2 = 1.0 / (2.0 * 0.075 * 0.075);
+  float sumW = 0.0, sumA = 0.0;
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      float spW = exp(-0.18 * float(dx * dx + dy * dy));
+      vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * texelStep, vec2(0.001), vec2(0.999));
+      vec3 sRgb = texture(uVideo, suv).rgb;
+      float sl = dot(sRgb, vec3(0.299, 0.587, 0.114));
+      vec3 d = sRgb - centerRgb;
+      float rangeDist2 = dot(d, d) + 0.5 * (sl - cl) * (sl - cl);
+      float w = spW * exp(-rangeDist2 * inv2SigmaR2);
+      sumW += w;
+      sumA += w * maskAtUv(suv);
+    }
+  }
+  float refined = sumW > 1e-5 ? (sumA / sumW) : m0;
+  return smoothstep(0.36, 0.74, refined);
+}`;
+
+      const PREPASS_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uVideo;
+uniform sampler2D uMask;
+uniform vec4 uCrop;
+uniform vec2 uVideoSize;
+in vec2 vUv;
+out vec4 fragColor;
+${JB_HELPER}
+void main() {
+  vec3 rgb = texture(uVideo, vUv).rgb;
+  float a = jointBilateralAlpha(vUv, rgb);
+  // Erode person foreground cleanly out of background bokeh buffer to eliminate dark/color halos
+  float bgW = 1.0 - smoothstep(0.06, 0.42, a);
+  bgW = max(bgW * bgW, 0.0003);
+  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  float w = bgW * (1.0 + 0.45 * smoothstep(0.72, 1.0, luma));
+  fragColor = vec4(rgb * w, w);
+}`;
+
+      const VOGEL12_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform float uRadius;
+uniform float uAspect;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  vec4 acc = texture(uSrc, vUv);
+  for (int i = 0; i < 12; i++) {
+    float ang = float(i) * 2.39996323;
+    float r = sqrt((float(i) + 0.5) / 12.0) * uRadius;
+    vec2 suv = clamp(vUv + vec2(cos(ang) / uAspect, sin(ang)) * r, vec2(0.002), vec2(0.998));
+    acc += texture(uSrc, suv);
+  }
+  fragColor = acc / 13.0;
+}`;
+
+      const VOGEL24_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform float uRadius;
+uniform float uAspect;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  vec4 acc = texture(uSrc, vUv);
+  for (int i = 0; i < 24; i++) {
+    float ang = float(i) * 2.39996323;
+    float r = sqrt((float(i) + 0.5) / 24.0) * uRadius;
+    vec2 suv = clamp(vUv + vec2(cos(ang) / uAspect, sin(ang)) * r, vec2(0.002), vec2(0.998));
+    acc += texture(uSrc, suv);
+  }
+  fragColor = acc / 25.0;
+}`;
+
+      const COMP_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uVideo;
+uniform sampler2D uMask;
+uniform sampler2D uBokeh;
+uniform vec4 uCrop;
+uniform vec2 uVideoSize;
+in vec2 vUv;
+out vec4 fragColor;
+${JB_HELPER}
+void main() {
+  vec3 sharp = texture(uVideo, vUv).rgb;
+  float a = jointBilateralAlpha(vUv, sharp);
+  vec4 bg = texture(uBokeh, vUv);
+  vec3 bokehBg = bg.rgb / max(bg.a, 1e-5);
+  fragColor = vec4(mix(bokehBg, sharp, a), 1.0);
+}`;
+
+      try {
+        const pre = linkProg(VS, PREPASS_FS);
+        const v12 = linkProg(VS, VOGEL12_FS);
+        const v24 = linkProg(VS, VOGEL24_FS);
+        const comp = linkProg(VS, COMP_FS);
+
+        const mkTex = (filter) => {
+          const t = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, t);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          return t;
+        };
+        const mkFbo = () => {
+          const tex = mkTex(gl.LINEAR);
+          const fbo = gl.createFramebuffer();
+          return { fbo, tex, w: 0, h: 0 };
+        };
+
+        const vao = gl.createVertexArray();
+        const videoTex = mkTex(gl.LINEAR);
+        const maskTex = mkTex(gl.LINEAR);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.bindTexture(gl.TEXTURE_2D, maskTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, SEG_SIZE, SEG_SIZE, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+
+        glState = {
+          vao,
+          videoTex,
+          maskTex,
+          fboHalf: mkFbo(),
+          fboQ1: mkFbo(),
+          fboQ2: mkFbo(),
+          pre: {
+            p: pre,
+            uFlipY: gl.getUniformLocation(pre, "uFlipY"),
+            uVideo: gl.getUniformLocation(pre, "uVideo"),
+            uMask: gl.getUniformLocation(pre, "uMask"),
+            uCrop: gl.getUniformLocation(pre, "uCrop"),
+            uVideoSize: gl.getUniformLocation(pre, "uVideoSize")
+          },
+          v12: {
+            p: v12,
+            uFlipY: gl.getUniformLocation(v12, "uFlipY"),
+            uSrc: gl.getUniformLocation(v12, "uSrc"),
+            uRadius: gl.getUniformLocation(v12, "uRadius"),
+            uAspect: gl.getUniformLocation(v12, "uAspect")
+          },
+          v24: {
+            p: v24,
+            uFlipY: gl.getUniformLocation(v24, "uFlipY"),
+            uSrc: gl.getUniformLocation(v24, "uSrc"),
+            uRadius: gl.getUniformLocation(v24, "uRadius"),
+            uAspect: gl.getUniformLocation(v24, "uAspect")
+          },
+          comp: {
+            p: comp,
+            uFlipY: gl.getUniformLocation(comp, "uFlipY"),
+            uVideo: gl.getUniformLocation(comp, "uVideo"),
+            uMask: gl.getUniformLocation(comp, "uMask"),
+            uBokeh: gl.getUniformLocation(comp, "uBokeh"),
+            uCrop: gl.getUniformLocation(comp, "uCrop"),
+            uVideoSize: gl.getUniformLocation(comp, "uVideoSize")
+          }
+        };
+        return glState;
+      } catch (err) {
+        console.warn("WebGL2 portrait blur unavailable:", err);
+        glFailed = true;
+        return null;
+      }
+    }
+
+    function ensureFboSize(target, w, h) {
+      if (target.w === w && target.h === h) return;
+      target.w = w;
+      target.h = h;
+      gl.bindTexture(gl.TEXTURE_2D, target.tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.tex, 0);
+    }
+
+    function drawBlur2dFallback(vw, vh) {
+      const ctx = videoBlurCanvas.getContext("2d");
+      if (!ctx) return;
+      if (videoBlurCanvas.width !== vw || videoBlurCanvas.height !== vh) {
+        videoBlurCanvas.width = vw;
+        videoBlurCanvas.height = vh;
+      }
+      const sw = Math.max(80, Math.round(vw * 0.25)), sh = Math.max(45, Math.round(vh * 0.25));
+      const sc = fallback2dSmall || (fallback2dSmall = document.createElement("canvas"));
+      if (sc.width !== sw || sc.height !== sh) { sc.width = sw; sc.height = sh; }
+      const pc = fallback2dPerson || (fallback2dPerson = document.createElement("canvas"));
+      if (pc.width !== vw || pc.height !== vh) { pc.width = vw; pc.height = vh; }
+      const mc = fallback2dMask || (fallback2dMask = document.createElement("canvas"));
+      if (mc.width !== SEG_SIZE || mc.height !== SEG_SIZE) { mc.width = SEG_SIZE; mc.height = SEG_SIZE; }
+
+      const mCtx = mc.getContext("2d");
+      const img = mCtx.createImageData(SEG_SIZE, SEG_SIZE);
+      for (let i = 0; i < SEG_SIZE * SEG_SIZE; i++) {
+        const o = i * 4;
+        img.data[o] = 255; img.data[o + 1] = 255; img.data[o + 2] = 255; img.data[o + 3] = maskBytes[i];
+      }
+      mCtx.putImageData(img, 0, 0);
+
+      const sCtx = sc.getContext("2d");
+      sCtx.filter = "blur(8px)";
+      sCtx.drawImage(video, 0, 0, sw, sh);
+      sCtx.filter = "none";
+
+      ctx.clearRect(0, 0, vw, vh);
+      ctx.drawImage(sc, 0, 0, vw, vh);
+
+      const pCtx = pc.getContext("2d");
+      pCtx.clearRect(0, 0, vw, vh);
+      pCtx.globalCompositeOperation = "source-over";
+      pCtx.drawImage(video, 0, 0, vw, vh);
+      pCtx.globalCompositeOperation = "destination-in";
+      pCtx.drawImage(mc, maskUploadedCrop.u0 * vw, maskUploadedCrop.v0 * vh, (maskUploadedCrop.u1 - maskUploadedCrop.u0) * vw, (maskUploadedCrop.v1 - maskUploadedCrop.v0) * vh);
+      pCtx.globalCompositeOperation = "source-over";
+      ctx.drawImage(pc, 0, 0, vw, vh);
+    }
+
+    function renderBlurFrame(nowMs = performance.now()) {
       if (!blurBgOn || isReplayTab || !video.videoWidth || !video.videoHeight) return;
       const vw = video.videoWidth, vh = video.videoHeight;
-      const outW = 640, outH = Math.max(180, Math.round(outW * vh / vw));
-      const mw = 256, mh = Math.max(96, Math.round(mw * vh / vw));
-      const sw = 144, sh = Math.max(54, Math.round(sw * vh / vw));
 
-      if (videoBlurCanvas.width !== outW || videoBlurCanvas.height !== outH) {
-        videoBlurCanvas.width = outW; videoBlurCanvas.height = outH;
-        blurPersonCanvas.width = outW; blurPersonCanvas.height = outH;
+      if (!hasNeuralMask && !maskDirty) {
+        fillFallbackMaskBytes(vw, vh);
       }
-      if (blurInputCanvas.width !== mw || blurInputCanvas.height !== mh) {
-        blurInputCanvas.width = mw; blurInputCanvas.height = mh;
-        blurMaskCanvas.width = mw; blurMaskCanvas.height = mh;
-        blurMaskImageData = blurMaskCtx.createImageData(mw, mh);
-      }
-      if (blurSmallCanvas.width !== sw || blurSmallCanvas.height !== sh) {
-        blurSmallCanvas.width = sw; blurSmallCanvas.height = sh;
+      runSegmentationStep(nowMs);
+
+      const s = initBlurWebGL();
+      if (!s) {
+        drawBlur2dFallback(vw, vh);
+        videoBlurCanvas.hidden = false;
+        return;
       }
 
-      let gotMask = false;
-      if (imageSegmenter && blurInputCtx) {
-        try {
-          blurInputCtx.drawImage(video, 0, 0, mw, mh);
-          blurLastTs = Math.max(blurLastTs + 1, Math.floor(performance.now()));
-          const consumeSeg = (seg) => {
-            const masks = seg && seg.confidenceMasks;
-            if (!masks || !masks.length) return;
-            const conf = masks[masks.length - 1].getAsFloat32Array();
-            const n = Math.min(conf.length, mw * mh);
-            if (n < mw * 4) return;
-            // Verify polarity: top-left & top-right corners are room background; center/body is person
-            let px = Math.floor(mw * 0.5), py = Math.floor(mh * 0.65);
-            if (latestPredCamT && latestPredCamT[2] > 0.2) {
-              const f = Number(window.lastKnownFocal || 0) || Math.max(vw, vh) * 0.9;
-              const sx = Math.round((f * latestPredCamT[0] / latestPredCamT[2] + vw * 0.5) * (mw / vw));
-              const sy = Math.round((f * (latestPredCamT[1] - 0.15) / latestPredCamT[2] + vh * 0.5) * (mh / vh));
-              if (sx >= 4 && sx < mw - 4 && sy >= 4 && sy < mh - 4) { px = sx; py = sy; }
-            }
-            const cornerBg = 0.5 * (conf[2] + conf[mw - 3]);
-            const centerFg = conf[py * mw + px];
-            const invert = cornerBg > centerFg + 0.2;
-            const d = blurMaskImageData.data;
-            for (let i = 0; i < n; i++) {
-              const raw = invert ? (1.0 - conf[i]) : conf[i];
-              const p = Math.max(0, Math.min(1, (raw - 0.30) / 0.36));
-              const a = Math.round(p * p * (3 - 2 * p) * 255);
-              const o = i * 4;
-              d[o] = 255; d[o + 1] = 255; d[o + 2] = 255; d[o + 3] = a;
-            }
-            blurMaskCtx.putImageData(blurMaskImageData, 0, 0);
-            gotMask = true;
-          };
-          const maybeRes = imageSegmenter.segmentForVideo(blurInputCanvas, blurLastTs, consumeSeg);
-          if (!gotMask && maybeRes) {
-            consumeSeg(maybeRes);
-            if (typeof maybeRes.close === "function") maybeRes.close();
-          }
-        } catch (err) {
-          gotMask = false;
-        }
+      if (videoBlurCanvas.width !== vw || videoBlurCanvas.height !== vh) {
+        videoBlurCanvas.width = vw;
+        videoBlurCanvas.height = vh;
       }
-      if (!gotMask) {
-        drawFallbackMeshMask(mw, mh, vw, vh);
+      blurVW = vw;
+      blurVH = vh;
+
+      const hw = Math.max(2, vw >> 1), hh = Math.max(2, vh >> 1);
+      const qw = Math.max(2, vw >> 2), qh = Math.max(2, vh >> 2);
+      ensureFboSize(s.fboHalf, hw, hh);
+      ensureFboSize(s.fboQ1, qw, qh);
+      ensureFboSize(s.fboQ2, qw, qh);
+
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.bindVertexArray(s.vao);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, s.videoTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, s.maskTex);
+      if (maskDirty) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SEG_SIZE, SEG_SIZE, gl.RED, gl.UNSIGNED_BYTE, maskBytes);
+        maskDirty = false;
       }
 
-      // 1. Blurred background layer (downsampled + 2D blur -> fast bokeh with 0 CUDA contention)
-      blurSmallCtx.save();
-      blurSmallCtx.filter = "blur(7px)";
-      blurSmallCtx.drawImage(video, -4, -4, sw + 8, sh + 8);
-      blurSmallCtx.restore();
+      const cu0 = maskUploadedCrop.u0, cv0 = maskUploadedCrop.v0;
+      const cu1 = maskUploadedCrop.u1, cv1 = maskUploadedCrop.v1;
+      const aspect = vw / Math.max(1, vh);
+      const r1 = 0.008 + blurStrength * 0.012;
+      const r2 = 0.015 + blurStrength * 0.030;
 
-      blurOutCtx.clearRect(0, 0, outW, outH);
-      blurOutCtx.imageSmoothingEnabled = true;
-      blurOutCtx.drawImage(blurSmallCanvas, 0, 0, outW, outH);
+      // Pass 1: foreground-excluded pre-pass into fboHalf
+      gl.bindFramebuffer(gl.FRAMEBUFFER, s.fboHalf.fbo);
+      gl.viewport(0, 0, hw, hh);
+      gl.useProgram(s.pre.p);
+      gl.uniform1f(s.pre.uFlipY, 0.0);
+      gl.uniform1i(s.pre.uVideo, 0);
+      gl.uniform1i(s.pre.uMask, 1);
+      gl.uniform4f(s.pre.uCrop, cu0, cv0, cu1, cv1);
+      gl.uniform2f(s.pre.uVideoSize, vw, vh);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      // 2. Sharp foreground cutout with feathered matte edges
-      blurPersonCtx.clearRect(0, 0, outW, outH);
-      blurPersonCtx.globalCompositeOperation = "source-over";
-      blurPersonCtx.filter = "none";
-      blurPersonCtx.drawImage(video, 0, 0, outW, outH);
-      blurPersonCtx.globalCompositeOperation = "destination-in";
-      blurPersonCtx.filter = "blur(3px)";
-      blurPersonCtx.drawImage(blurMaskCanvas, 0, 0, outW, outH);
-      blurPersonCtx.globalCompositeOperation = "source-over";
-      blurPersonCtx.filter = "none";
+      // Pass 2a: inner 13-tap Vogel disc bokeh -> fboQ1
+      gl.bindFramebuffer(gl.FRAMEBUFFER, s.fboQ1.fbo);
+      gl.viewport(0, 0, qw, qh);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, s.fboHalf.tex);
+      gl.useProgram(s.v12.p);
+      gl.uniform1f(s.v12.uFlipY, 0.0);
+      gl.uniform1i(s.v12.uSrc, 2);
+      gl.uniform1f(s.v12.uRadius, r1);
+      gl.uniform1f(s.v12.uAspect, aspect);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      blurOutCtx.drawImage(blurPersonCanvas, 0, 0, outW, outH);
+      // Pass 2b: outer 24-tap Vogel disc bokeh -> fboQ2
+      gl.bindFramebuffer(gl.FRAMEBUFFER, s.fboQ2.fbo);
+      gl.viewport(0, 0, qw, qh);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, s.fboQ1.tex);
+      gl.useProgram(s.v24.p);
+      gl.uniform1f(s.v24.uFlipY, 0.0);
+      gl.uniform1i(s.v24.uSrc, 2);
+      gl.uniform1f(s.v24.uRadius, r2);
+      gl.uniform1f(s.v24.uAspect, aspect);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // Pass 3: full-res native-HD sharp person + joint-bilateral edge composite -> screen
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, vw, vh);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, s.fboQ2.tex);
+      gl.useProgram(s.comp.p);
+      gl.uniform1f(s.comp.uFlipY, 1.0);
+      gl.uniform1i(s.comp.uVideo, 0);
+      gl.uniform1i(s.comp.uMask, 1);
+      gl.uniform1i(s.comp.uBokeh, 2);
+      gl.uniform4f(s.comp.uCrop, cu0, cv0, cu1, cv1);
+      gl.uniform2f(s.comp.uVideoSize, vw, vh);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindVertexArray(null);
       videoBlurCanvas.hidden = false;
     }
 
-    function stopBlurLoop(hideCanvas = false) {
-      if (blurLoopTimer) {
-        window.clearInterval(blurLoopTimer);
-        blurLoopTimer = 0;
+    function blurTickRvfc(nowMs) {
+      blurRvfcId = 0;
+      if (!running || !blurBgOn || isReplayTab) return;
+      if (!document.hidden && !video.paused && video.videoWidth) {
+        renderBlurFrame(nowMs);
       }
+      if (running && blurBgOn && typeof video.requestVideoFrameCallback === "function") {
+        blurRvfcId = video.requestVideoFrameCallback(blurTickRvfc);
+      }
+    }
+
+    function blurTickRaf(nowMs) {
+      blurRafId = 0;
+      if (!running || !blurBgOn || isReplayTab) return;
+      if (!document.hidden && !video.paused && video.videoWidth && video.currentTime !== blurLastVideoTime) {
+        blurLastVideoTime = video.currentTime;
+        renderBlurFrame(nowMs);
+      }
+      if (running && blurBgOn && !blurUseRvfc) {
+        blurRafId = window.requestAnimationFrame(blurTickRaf);
+      }
+    }
+
+    function stopBlurLoop(hideCanvas = false) {
+      if (blurRvfcId && typeof video.cancelVideoFrameCallback === "function") {
+        video.cancelVideoFrameCallback(blurRvfcId);
+      }
+      blurRvfcId = 0;
+      if (blurRafId) {
+        window.cancelAnimationFrame(blurRafId);
+        blurRafId = 0;
+      }
+      segBusy = false;
       if (hideCanvas || !blurBgOn || !videoBlurCanvas.width) {
         videoBlurCanvas.hidden = true;
       }
@@ -1253,23 +1773,31 @@
       }
       ensureImageSegmenter();
       if (running && !video.paused && video.videoWidth) {
-        renderBlurFrame();
+        renderBlurFrame(performance.now());
       }
-      if (!blurLoopTimer && running) {
-        blurLoopTimer = window.setInterval(() => {
-          if (!running || !blurBgOn || document.hidden || video.paused || !video.videoWidth) return;
-          renderBlurFrame();
-        }, 42);
+      if (!running) return;
+      if (typeof video.requestVideoFrameCallback === "function") {
+        blurUseRvfc = true;
+        if (!blurRvfcId) blurRvfcId = video.requestVideoFrameCallback(blurTickRvfc);
+      } else {
+        blurUseRvfc = false;
+        if (!blurRafId) blurRafId = window.requestAnimationFrame(blurTickRaf);
       }
     }
 
     function setBlurBg(on, savePref = true) {
       blurBgOn = Boolean(on) && !isReplayTab;
       if (blurBgCheckbox) blurBgCheckbox.checked = blurBgOn;
+      if (blurBgStrengthInput) {
+        blurBgStrengthInput.hidden = !blurBgOn;
+        blurBgStrengthInput.value = String(blurStrength);
+      }
       if (savePref && !isReplayTab) {
         try { localStorage.setItem("demoBlurBg", blurBgOn ? "1" : "0"); } catch (e) {}
       }
       if (blurBgOn) {
+        hasNeuralMask = false;
+        segNextCrop = { u0: 0, v0: 0, u1: 1, v1: 1 };
         ensureBlurLoop();
       } else {
         stopBlurLoop(true);
@@ -1281,6 +1809,25 @@
       blurBgCheckbox.checked = blurBgOn && !isReplayTab;
       blurBgCheckbox.addEventListener("change", (e) => setBlurBg(e.target.checked, true));
     }
+    if (blurBgStrengthInput) {
+      blurBgStrengthInput.value = String(blurStrength);
+      blurBgStrengthInput.hidden = !(blurBgOn && !isReplayTab);
+      blurBgStrengthInput.addEventListener("input", (e) => {
+        blurStrength = Math.max(0.25, Math.min(1.0, Number(e.target.value) || 0.72));
+        try { localStorage.setItem("demoBlurStrength", String(blurStrength)); } catch (err) {}
+        if (blurBgOn && !isReplayTab && video.videoWidth) renderBlurFrame(performance.now());
+      });
+    }
+
+    window.demoDebugBlur = () => ({
+      ready: Boolean(glState),
+      vw: blurVW,
+      vh: blurVH,
+      crop: maskUploadedCrop,
+      segReady: Boolean(imageSegmenter),
+      segModel: segModelName,
+      strength: blurStrength
+    });
 
     let faceLandmarker = null;
     let jawTracking = false;
