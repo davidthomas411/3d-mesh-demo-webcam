@@ -715,6 +715,7 @@
       const dropReference = () => { for (const v of Object.values(xrayViews)) v.clearReference(); if (ctVolView) ctVolView.clearReference("drr"); };
       drrCanvas.style.cursor = "grab";
       drrCanvas.addEventListener("pointerdown", (e) => {
+        if (e.shiftKey) return;                                 // shift-drag moves the zoomed picture (below)
         drag = { x: e.clientX, y: e.clientY, yaw: drrOrbit.yaw, pitch: drrOrbit.pitch };
         drrCanvas.setPointerCapture(e.pointerId);
         drrCanvas.style.cursor = "grabbing";
@@ -730,6 +731,114 @@
       drrCanvas.addEventListener("pointerup", end);
       drrCanvas.addEventListener("pointercancel", end);
       drrCanvas.addEventListener("dblclick", () => { drrOrbit.yaw = 0; drrOrbit.pitch = 0; dropReference(); });
+    }
+
+    /*
+     * One view for the DRR and the CT picture: they always show the same part of the body at the same size.
+     *   manual   the wheel zooms (1x to 8x) on either picture; dragging the CT, or shift-dragging the DRR, moves it;
+     *            a double-click goes back to the whole picture.
+     *   region   "Zoom to region" centres and sizes both pictures on the anatomical regions ticked in the reference panel
+     *            (head, thorax, pelvis...), following the body. While a reference is held it stops following, so that the
+     *            green/magenta comparison is of one fixed place.
+     * A captured reference belongs to one view, so changing the view drops it.
+     */
+    const imgView = { zoom: 1, panX: 0, panY: 0, tracked: false, box: null };
+    let zoomRegions = null;
+    function dropImagingReferences() {
+      for (const v of Object.values(xrayViews)) v.clearReference();
+      if (ctVolView) ctVolView.clearReference();
+    }
+    function selectedRegionBox() {
+      if (!latestVertices) return null;
+      const names = getSelectedRegionNames().filter((n) => n !== "fullBody");
+      if (!names.length) return null;
+      const regions = anatomicalRegions || (zoomRegions = zoomRegions || buildAnatomicalRegions(latestVertices));
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity, n = 0;
+      for (const name of names) for (const i of regions[name] || []) {
+        const x = latestVertices[i * 3], y = latestVertices[i * 3 + 1], z = latestVertices[i * 3 + 2];
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z; n++;
+      }
+      if (!n) return null;
+      return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, cz: (z0 + z1) / 2, half: Math.min(0.55, Math.max(0.1, 0.65 * Math.max(x1 - x0, y1 - y0))), names };
+    }
+    function imagingViewNow(insetCentre, referenceHeld) {
+      let cx = insetCentre[0], cy = insetCentre[1], cz = 0, half = 0.55, label = "";
+      if (imgView.tracked) {
+        const box = referenceHeld && imgView.box ? imgView.box : selectedRegionBox();
+        if (box) {
+          const b = imgView.box, k = b && !referenceHeld ? 0.2 : 1;        // follow smoothly
+          imgView.box = b && box !== b ? { cx: b.cx + k * (box.cx - b.cx), cy: b.cy + k * (box.cy - b.cy), cz: b.cz + k * (box.cz - b.cz),
+                                           half: b.half + k * (box.half - b.half), names: box.names } : box;
+          ({ cx, cy, cz, half } = imgView.box);
+          label = imgView.box.names.join(" + ");
+        }
+      } else imgView.box = null;
+      const custom = imgView.tracked || imgView.zoom !== 1 || imgView.panX !== 0 || imgView.panY !== 0;
+      return { centre: [cx + imgView.panX, cy + imgView.panY, cz], half: half / imgView.zoom, custom, label };
+    }
+    for (const [canvas, needShift] of [[drrCanvas, true], [ctCanvas, false]]) {
+      let pan = null;
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        imgView.zoom = Math.min(8, Math.max(1, imgView.zoom * Math.exp(-e.deltaY * 0.0015)));
+        if (imgView.zoom === 1) { imgView.panX = 0; imgView.panY = 0; }
+        dropImagingReferences();
+      }, { passive: false });
+      canvas.addEventListener("pointerdown", (e) => {
+        if (needShift !== e.shiftKey) return;
+        pan = { x: e.clientX, y: e.clientY, panX: imgView.panX, panY: imgView.panY };
+        canvas.setPointerCapture(e.pointerId);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!pan) return;
+        const perPx = 2 * (imgView.box ? imgView.box.half : 0.55) / imgView.zoom / Math.max(1, canvas.clientWidth);
+        imgView.panX = pan.panX - (e.clientX - pan.x) * perPx;
+        imgView.panY = pan.panY - (e.clientY - pan.y) * perPx;
+        dropImagingReferences();
+      });
+      const endPan = () => { pan = null; };
+      canvas.addEventListener("pointerup", endPan);
+      canvas.addEventListener("pointercancel", endPan);
+      canvas.addEventListener("dblclick", () => { imgView.zoom = 1; imgView.panX = 0; imgView.panY = 0; dropImagingReferences(); });
+      if (!needShift) canvas.style.cursor = "grab";
+    }
+
+    /*
+     * Maximise: a picture (DRR or CT) takes the large frame on the right, and the 3-D view goes where the picture was, as a
+     * live miniature. Clicking the miniature, or the button again, puts them back. Only one picture is large at a time.
+     */
+    let maximised = null, miniFigure = null;
+    function placeMaximised() {
+      if (!maximised) return;
+      const r = document.getElementById("mesh").getBoundingClientRect();
+      Object.assign(maximised.style, { left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px" });
+    }
+    function toggleMaximise(figure) {
+      const was = maximised;
+      if (was) {
+        was.classList.remove("maximised");
+        Object.assign(was.style, { left: "", top: "", width: "", height: "" });
+        if (miniFigure) miniFigure.remove();
+        maximised = null;
+      }
+      if (was === figure || !figure) return;
+      if (!miniFigure) {
+        miniFigure = document.createElement("figure");
+        miniFigure.className = "miniMesh";
+        miniFigure.innerHTML = '<figcaption>3-D view (click to put it back)</figcaption><canvas width="480" height="480"></canvas>';
+        miniFigure.addEventListener("click", () => toggleMaximise(null));
+      }
+      maximised = figure;
+      figure.classList.add("maximised");
+      figure.before(miniFigure);
+      placeMaximised();
+    }
+    window.addEventListener("resize", placeMaximised);
+    function miniMeshDraw() {
+      if (!maximised || !miniFigure || !renderer) return;
+      placeMaximised();
+      const canvas = miniFigure.querySelector("canvas"), source = renderer.domElement, side = Math.min(source.width, source.height);
+      canvas.getContext("2d").drawImage(source, (source.width - side) / 2, (source.height - side) / 2, side, side, 0, 0, canvas.width, canvas.height);
     }
 
     function xrayViewFor(mode) {
@@ -765,6 +874,13 @@
       const insetCentre = insetCentreCam && latestPredCamT
         ? [insetCentreCam[0] - latestPredCamT[0], insetCentreCam[1] - latestPredCamT[1], 0]
         : centre;
+      const refHeld = (ctVolView && (ctVolView.holdsReference("slice") || ctVolView.holdsReference("drr")))
+        || Object.values(xrayViews).some((v) => v.hasReference);
+      const iv = imagingViewNow(insetCentre, refHeld), viewCentre = iv.centre;
+      for (const v of Object.values(xrayViews)) v.half = iv.half;
+      if (ctVolView) { ctVolView.half = iv.half; ctVolView.followCentre = iv.custom; }
+      if (ctView) ctView.half = iv.half;
+      const zoomNote = iv.custom ? " | " + (0.55 / iv.half).toFixed(1) + "x" + (iv.label ? " on " + iv.label : "") : "";
       const dpr = renderer.getPixelRatio(), source = renderer.domElement;
       const copyTo = (canvas, alpha = 1) => {
         const g = canvas.getContext("2d");
@@ -779,11 +895,11 @@
         if (voxelDrr) lastVoxelDrrMs = nowMs;
         const turned = drrOrbit.yaw !== 0 || drrOrbit.pitch !== 0;
         if (voxelDrr) {
-          ctVolView.renderDrr(insetCentre, { x: 0, y: 0, w: s, h: s }, turned ? drrOrbit : null);
+          ctVolView.renderDrr(viewCentre, { x: 0, y: 0, w: s, h: s }, turned ? drrOrbit : null);
           copyTo(drrCanvas);
         }
         if (surfaceDrr) {                                      // on its own, or mixed over the voxel DRR
-          surfaceDrr.render("ap", insetCentre, { x: 0, y: 0, w: s, h: s }, turned ? drrOrbit : null);
+          surfaceDrr.render("ap", viewCentre, { x: 0, y: 0, w: s, h: s }, turned ? drrOrbit : null);
           copyTo(drrCanvas, voxelDrr ? drrBlend : 1);
         }
         const bones = drrSource === "atlas" || !(skeletonMode === "skel" && skelLayer) ? "CT atlas bones" : "SKEL skeleton";
@@ -794,19 +910,20 @@
           ? "turned " + Math.round(drrOrbit.yaw * 180 / Math.PI) + "° / " + Math.round(drrOrbit.pitch * 180 / Math.PI) + "°, double-click to reset"
           : "camera view, drag to turn";
         drrCaption.textContent = ((voxelDrr && ctVolView.holdsReference("drr")) || (surfaceDrr && surfaceDrr.hasReference))
-          ? "DRR X-ray (" + what + "): reference green, live magenta"
-          : "DRR X-ray (" + what + ", " + view + ")";
+          ? "DRR X-ray (" + what + "): reference green, live magenta" + zoomNote
+          : "DRR X-ray (" + what + ", " + view + ")" + zoomNote;
       }
       if (showC) {
         // a reference only means something in a picture fixed to the camera: while one is held the slice is in the camera plane
         const held = real && ctVolView.holdsReference("slice"), aligned = ctBodyAligned && !held;
-        if (real) ctVolView.render(insetCentre, ctOffsetM, { x: 0, y: 0, w: s, h: s }, aligned);
-        else ctView.render(insetCentre, ctOffsetM, { x: 0, y: 0, w: s, h: s });
+        if (real) ctVolView.render(viewCentre, ctOffsetM, { x: 0, y: 0, w: s, h: s }, aligned);
+        else ctView.render(viewCentre, ctOffsetM, { x: 0, y: 0, w: s, h: s });
         copyTo(ctCanvas);
         const petNote = petOn && petVolume ? (petVolume.meta.simulated ? " + PET (simulated uptake)" : " + PET") : "";
         ctCaption.textContent = !real ? "Label CT slice (atlas, not CT voxels)"
           : held ? "CT, camera plane: reference green, live magenta"
           : "CT" + petNote + ", reference subject, " + (ctVolume.meta.rigid ? "rigid" : "deformed live") + (aligned ? ", coronal to the body" : ", camera plane") + " (not this person's CT)";
+        if (zoomNote) ctCaption.textContent += zoomNote;
       }
       renderer.setViewport(0, 0, size.x, size.y);
     }
@@ -909,6 +1026,13 @@
         '<span>Scale skeleton to the body (off: atlas size)</span></label>' +
         '<label class="anaRow"><input id="anaPredict" type="checkbox" checked>' +
         '<span>Predict between updates (low latency)</span></label>' +
+        '<label class="anaRow"><input id="anaCloud" type="checkbox">' +
+        '<span>Depth point cloud (Femto Bolt) <output id="anaCloudStatus"></output></span></label>' +
+        '<label class="anaRow"><input id="anaCloudPerson" type="checkbox">' +
+        '<span>Point cloud: only the person</span></label>' +
+        '<label class="anaRow"><input id="anaFuse" type="checkbox">' +
+        '<span>Fit the mesh to the depth (low latency) <output id="anaFuseStatus"></output></span></label>' +
+        '<label class="anaRow"><input id="anaZoomTrack" type="checkbox"><span>Zoom to region</span></label>' +
         '<label class="anaRow"><input id="anaXray" type="checkbox" checked>' +
         '<span>Live DRR X-ray</span></label>' +
         '<label class="anaRow"><input id="anaCt" type="checkbox" checked>' +
@@ -1105,7 +1229,290 @@
         });
         startJawTracking(jawStatus);
       }
+      document.querySelector("#anaCloud").addEventListener("change", (e) => setCloud(e.target.checked));
+      document.querySelector("#anaCloudPerson").addEventListener("change", (e) => { cloudPersonOnly = e.target.checked; });
+      if (boltCamera) {
+        // The webcam is the Femto Bolt: the depth fit is what this set-up is for, so it starts switched on. If the depth
+        // camera cannot be opened the server says why and the model's own mesh is shown, as without it.
+        depthFuse = true;
+        document.querySelector("#anaFuse").checked = true;
+        sendDepthConfig();
+      }
+      document.querySelector("#anaFuse").addEventListener("change", (e) => {
+        depthFuse = e.target.checked;
+        if (!depthFuse) { depthScale = 1; fitStats.n = 0; fitStats.last = 0; document.querySelector("#anaFuseStatus").textContent = ""; }
+        sendDepthConfig();
+      });
       placeControls(panel);
+    }
+
+    /*
+     * Depth point cloud of a Femto Bolt (server: depth/cloud.py, GET /cloud). Points arrive in the Bolt's colour-camera frame
+     * (x right, y down, z forward, mm); the 3-D view's camera space is that frame with y and z flipped, which is also where
+     * the mesh is placed, so the cloud and the mesh share a space when the page's webcam is the Bolt's colour camera. The
+     * cloud is metric and the mesh's distance is an estimate from the picture, so they need not coincide.
+     */
+    let cloudOn = false, cloudObject = null, cloudSeq = 0;
+    // Depth fusion (server: depth/live.py). The server measures ONE number, how much bigger and farther the body really is than
+    // the picture alone suggested; the mesh is scaled about the camera by it. Only meaningful when the webcam is the Bolt.
+    let boltCamera = false, depthFuse = false, depthScale = 1;
+
+    function sendDepthConfig() {
+      if (streamSocket && streamSocket.readyState === WebSocket.OPEN) {
+        streamSocket.send(JSON.stringify({ type: "config", action: "set_depth", fusion: depthFuse, bolt: boltCamera }));
+      }
+    }
+
+    function handleDepthInfo(info) {
+      // A model reply's note about the depth fit. The fitted meshes themselves arrive on their own (applyFittedMesh).
+      if (!depthFuse) { depthScale = 1; return; }
+      depthScale = 1;                                // fitted meshes are already where they belong
+      const el = document.querySelector("#anaFuseStatus");
+      if (el && info && !info.ok) el.textContent = info.reason || "no fit";
+    }
+
+    /*
+     * A mesh from the low-latency path (server: depth/tracker.py): the newest model mesh fitted to one depth frame. It
+     * replaces the mesh on screen, with its joints for the skeleton. Its age is the depth frame's age, not the picture's.
+     */
+    const fitStats = { last: 0, rate: 0, total: 0, n: 0, pose: 0 };
+    function applyFittedMesh(m, data) {
+      const received = new Float32Array(data), nV = 18439 * 3, nJ = (m.joints || 0) * 12, nU = m.surface || 0;
+      if (received.length < nV + nJ + nU) return;
+      // The placed mesh and its joints are what the skeleton is built on: the model's pose, moved as one body.
+      latestRigInput = received.subarray(0, nV + nJ);
+      const placed = received.subarray(0, nV);
+      // The skin that is drawn is the placed mesh with each vertex slid along its camera ray onto the measured surface.
+      let vertices = placed;
+      if (nU === 18439) {
+        const u = received.subarray(nV + nJ, nV + nJ + nU), t = m.pred_cam_t;
+        vertices = new Float32Array(nV);
+        for (let i = 0, k = 0; i < 18439; i++, k += 3) {
+          const f = 1 + u[i];
+          vertices[k] = (placed[k] + t[0]) * f - t[0];
+          vertices[k + 1] = (placed[k + 1] + t[1]) * f - t[1];
+          vertices[k + 2] = (placed[k + 2] + t[2]) * f - t[2];
+        }
+      }
+      if (bodyMesh) bodyMesh.visible = true;
+      latestVertices = new Float32Array(vertices);
+      latestPredCamT = new Float32Array(m.pred_cam_t);
+      lastMeshId = m.mesh_id;
+      depthScale = 1;
+      const nowMs = Date.now();
+      const depthArrivedMs = nowMs - (m.depth_age_ms + Math.max(0, nowMs - m.sent_ms));   // when the depth frame reached the computer
+      const t0 = performance.now();
+      updateMesh(vertices, m.pred_cam_t, depthArrivedMs);
+      const total = Date.now() - depthArrivedMs + (performance.now() - t0);
+      // Two ages, because two cameras feed what is on screen. Where the body IS comes from the depth frame. HOW IT IS POSED
+      // (a turn of the head, an arm) comes from the picture the model last worked on, which is much older.
+      const pose = m.capture_timestamp_ms ? Date.now() - Number(m.capture_timestamp_ms) : 0;
+      const tNow = performance.now();
+      // fits a second, counted over the last second (messages can arrive in bursts, so the gap between two says little)
+      fitStats.times = (fitStats.times || []).filter((x) => tNow - x < 1000);
+      fitStats.times.push(tNow);
+      fitStats.rate = fitStats.times.length;
+      fitStats.last = tNow; fitStats.n++;
+      fitStats.total = fitStats.total ? 0.9 * fitStats.total + 0.1 * total : total;
+      fitStats.pose = fitStats.pose ? 0.9 * fitStats.pose + 0.1 * pose : pose;
+      window.demoFit = { n: fitStats.n, rate: fitStats.rate, totalMs: fitStats.total, poseMs: fitStats.pose, info: m.depth, modelAgeMs: m.model_age_ms };
+      const d = m.depth || {};
+      status.textContent = "Depth fit active | " + fitStats.rate.toFixed(0) + " fits/s | position and surface: " +
+        fitStats.total.toFixed(0) + " ms after the depth frame arrived | pose: " + fitStats.pose.toFixed(0) +
+        " ms after the picture was taken (each camera's own delay comes on top)";
+      const el = document.querySelector("#anaFuseStatus");
+      if (el) el.textContent = d.held ? "holding the last fit: " + (d.reason || "no depth on the body")
+        : d.median_mm !== undefined && d.median_mm !== null
+          ? "skin a median " + d.median_mm.toFixed(1) + " mm from the depth, " + Math.round(100 * (d.within_2mm || 0)) + "% within 2 mm"
+          : "on";
+    }
+
+    /*
+     * Person only: a point of the cloud is kept if it lies on the body mesh as the colour camera sees it. The mesh's depth is
+     * drawn from that camera (the Bolt's factory intrinsics) into a small target; the cloud's shader looks its point up there.
+     * With the depth fit on, the mesh is on the measured surface and the test is tight; without it the mesh's distance is only
+     * an estimate, so the test is loose.
+     */
+    let cloudPersonOnly = false, bodyMask = null;
+    function ensureBodyMask(k) {
+      if (bodyMask || !bodyMesh) return bodyMask;
+      const target = new THREE.WebGLRenderTarget(320, 180, { type: THREE.HalfFloatType, format: THREE.RGBAFormat, depthBuffer: true,
+        minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+      const cam = new THREE.Camera(), n = 0.1, f = 12.0;
+      // the colour camera as a projection: u = k0 x / z + k2, v = k1 y / z + k3 (fractions of the picture), looking down -z here
+      cam.projectionMatrix.set(
+        2 * k[0], 0, -(2 * k[2] - 1), 0,
+        0, 2 * k[1], -(1 - 2 * k[3]), 0,
+        0, 0, -(f + n) / (f - n), -2 * f * n / (f - n),
+        0, 0, -1, 0);
+      cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+      const material = new THREE.ShaderMaterial({
+        side: THREE.DoubleSide,
+        vertexShader: "varying float vDepth; void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); vDepth = -mv.z; gl_Position = projectionMatrix * mv; }",
+        fragmentShader: "varying float vDepth; void main(){ gl_FragColor = vec4(vDepth, 0.0, 0.0, 1.0); }",
+      });
+      const mesh = new THREE.Mesh(bodyMesh.geometry, material);
+      mesh.frustumCulled = false; mesh.matrixAutoUpdate = false;
+      const maskScene = new THREE.Scene();
+      maskScene.add(mesh);
+      bodyMask = { target, cam, mesh, scene: maskScene };
+      return bodyMask;
+    }
+
+    function cloudPreRender() {
+      if (!cloudObject || !cloudObject.visible) return;
+      const u = cloudObject.material.uniforms;
+      const on = cloudPersonOnly && bodyMesh && bodyMesh.visible && latestVertices;
+      u.uPersonOnly.value = on ? 1 : 0;
+      if (!on) return;
+      const mask = ensureBodyMask(cloudObject.userData.k);
+      bodyMesh.updateMatrixWorld();
+      mask.mesh.matrix.copy(bodyMesh.matrixWorld); mask.mesh.matrixWorld.copy(bodyMesh.matrixWorld);
+      const prev = renderer.getRenderTarget(), pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha();
+      renderer.setRenderTarget(mask.target); renderer.setClearColor(0x000000, 0); renderer.clear();
+      renderer.render(mask.scene, mask.cam);
+      renderer.setRenderTarget(prev); renderer.setClearColor(pc, pa);
+      u.uBody.value = mask.target.texture;
+      u.uPersonTol.value = depthFuse && fitStats.n ? 0.15 : 0.35;      // metres, or a fraction of the distance when loose
+      u.uPersonLoose.value = depthFuse && fitStats.n ? 0 : 1;
+    }
+
+    /*
+     * One point per depth pixel, made on the graphics card. The server sends the raw depth image (uint16 mm) and, once, the
+     * calibration: for each depth pixel the direction it looks along, the depth-to-colour rotation and offset, and the colour
+     * camera's intrinsics. The vertex shader reads a pixel's depth, puts the point along its ray, moves it into the colour
+     * camera's frame and works out where it lands in the colour picture; the fragment shader takes that pixel of the video.
+     * Points that fall outside the picture, and all points when the webcam is not the Bolt, are coloured by distance.
+     */
+    async function buildCloudObject(statusEl) {
+      const r = await fetch("/cloud/calibration", { cache: "no-store" });
+      if (r.status === 503) {
+        const info = await r.json().catch(() => ({}));
+        if (statusEl) statusEl.textContent = "unavailable: " + (info.error || "no camera");
+        return false;
+      }
+      if (r.status === 404) { if (statusEl) statusEl.textContent = "the server needs a restart for this option"; return false; }
+      if (r.status !== 200) { if (statusEl) statusEl.textContent = "starting the camera..."; return false; }
+      const calib = await r.json();
+      const rr = await fetch("/cloud/rays", { cache: "no-store" });
+      if (rr.status !== 200) return false;
+      const rays = new Float32Array(await rr.arrayBuffer()), w = calib.w, h = calib.h, n = w * h;
+      if (rays.length !== n * 2) return false;
+      const position = new Float32Array(n * 3), duv = new Float32Array(n * 2);
+      for (let i = 0; i < n; i++) {
+        position[i * 3] = rays[i * 2]; position[i * 3 + 1] = rays[i * 2 + 1];           // the ray; z is filled in by the shader
+        duv[i * 2] = ((i % w) + 0.5) / w; duv[i * 2 + 1] = (Math.floor(i / w) + 0.5) / h;
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(position, 3));
+      geometry.setAttribute("duv", new THREE.BufferAttribute(duv, 2));
+      const depthTex = new THREE.DataTexture(new Uint8Array(n * 2), w, h, THREE.RGFormat, THREE.UnsignedByteType);   // low byte, high byte
+      depthTex.minFilter = depthTex.magFilter = THREE.NearestFilter; depthTex.unpackAlignment = 1; depthTex.needsUpdate = true;
+      const videoTex = new THREE.VideoTexture(video);
+      videoTex.colorSpace = THREE.SRGBColorSpace;
+      const R = calib.R, material = new THREE.ShaderMaterial({
+        uniforms: {
+          uDepth: { value: depthTex }, uVideo: { value: videoTex }, uUseVideo: { value: 0 }, uSize: { value: 1.5 },
+          uBody: { value: null }, uPersonOnly: { value: 0 }, uPersonTol: { value: 0.05 }, uPersonLoose: { value: 0 },
+          uR: { value: new THREE.Matrix3().set(R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]) },
+          uT: { value: new THREE.Vector3(calib.t[0], calib.t[1], calib.t[2]) },
+          uK: { value: new THREE.Vector4(calib.k[0], calib.k[1], calib.k[2], calib.k[3]) },
+        },
+        vertexShader: `
+          attribute vec2 duv;
+          uniform sampler2D uDepth; uniform mat3 uR; uniform vec3 uT; uniform vec4 uK; uniform float uSize;
+          uniform sampler2D uBody; uniform float uPersonOnly; uniform float uPersonTol; uniform float uPersonLoose;
+          varying vec2 vUv; varying float vZ; varying float vOk;
+          void main() {
+            vec2 b = texture2D(uDepth, duv).rg;
+            float z = floor(b.r * 255.0 + 0.5) + 256.0 * floor(b.g * 255.0 + 0.5);            // mm
+            vOk = (z > 250.0 && z < 6000.0) ? 1.0 : 0.0;
+            vec3 pc = uR * vec3(position.xy * z, z) + uT;                                    // colour camera frame, mm
+            vUv = vec2(uK.x * pc.x / pc.z + uK.z, uK.y * pc.y / pc.z + uK.w);                // where it lands in the picture
+            vZ = pc.z / 1000.0;
+            if (uPersonOnly > 0.5 && vOk > 0.5) {
+              // the body mesh's depth where this point falls in the picture, and a few pixels around (the outline, hair, cloth)
+              float keep = 0.0;
+              for (int i = 0; i < 13; i++) {
+                // the point's own pixel, then two rings round it (about 2.5% and 5% of the picture's width)
+                float ang = 0.7853982 * float(i);
+                float rad = i == 0 ? 0.0 : (i < 9 ? 0.05 : 0.025);
+                vec2 o = rad * vec2(cos(ang), sin(ang) * 1.7778);
+                float mz = texture2D(uBody, vec2(vUv.x + o.x, 1.0 - vUv.y + o.y)).r;
+                float tol = uPersonLoose > 0.5 ? uPersonTol * mz : uPersonTol;
+                if (mz > 0.0 && abs(vZ - mz) < tol) keep = 1.0;
+              }
+              vOk = keep;
+            }
+            // the 3-D view's camera space is the colour camera's frame with y and z flipped (as for the mesh)
+            gl_Position = vOk > 0.5 ? projectionMatrix * modelViewMatrix * vec4(pc.x / 1000.0, -pc.y / 1000.0, -pc.z / 1000.0, 1.0)
+                                    : vec4(2.0, 2.0, 2.0, 1.0);
+            gl_PointSize = uSize;
+          }`,
+        fragmentShader: `
+          uniform sampler2D uVideo; uniform float uUseVideo;
+          varying vec2 vUv; varying float vZ; varying float vOk;
+          void main() {
+            if (vOk < 0.5) discard;
+            vec3 c;
+            if (uUseVideo > 0.5 && vUv.x > 0.0 && vUv.x < 1.0 && vUv.y > 0.0 && vUv.y < 1.0) {
+              c = texture2D(uVideo, vec2(vUv.x, 1.0 - vUv.y)).rgb;
+            } else {
+              float t = clamp((vZ - 0.5) / 3.0, 0.0, 1.0);                                   // near: warm, far: cool
+              c = (uUseVideo > 0.5 ? 0.3 : 1.0) * vec3(1.0 - 0.8 * t, 0.85 - 0.35 * abs(t - 0.4), 0.35 + 0.65 * t);
+            }
+            gl_FragColor = vec4(c, 1.0);
+            #include <colorspace_fragment>
+          }`,
+      });
+      cloudObject = new THREE.Points(geometry, material);
+      cloudObject.frustumCulled = false;
+      cloudObject.userData = { depthTex, pixels: n, k: calib.k };
+      scene.add(cloudObject);
+      return true;
+    }
+
+    function setCloud(on) {
+      const statusEl = document.querySelector("#anaCloudStatus");
+      if (cloudObject) cloudObject.visible = on;
+      const start = on && !cloudOn;
+      cloudOn = on;
+      if (start) cloudLoop(statusEl);
+      if (!on && statusEl) statusEl.textContent = "";
+    }
+
+    async function cloudLoop(statusEl) {
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      while (cloudOn) {
+        let pause = 15;
+        try {
+          if (!cloudObject) {
+            if (!(await buildCloudObject(statusEl))) { await wait(1000); continue; }
+            cloudObject.visible = cloudOn;
+          }
+          const r = await fetch("/cloud?after=" + cloudSeq, { cache: "no-store" });
+          if (r.status === 200) {
+            const bytes = new Uint8Array(await r.arrayBuffer()), tex = cloudObject.userData.depthTex;
+            cloudSeq = Number(r.headers.get("X-Cloud-Seq")) || cloudSeq;
+            if (bytes.length === tex.image.data.length) { tex.image.data.set(bytes); tex.needsUpdate = true; }
+            cloudObject.material.uniforms.uUseVideo.value = boltCamera && video.videoWidth ? 1 : 0;
+            const fps = r.headers.get("X-Cloud-Fps"), link = r.headers.get("X-Cloud-Link") || "";
+            if (statusEl) statusEl.textContent = (fps ? fps + " fps" : "on") + (boltCamera ? "" : ", coloured by distance (webcam is not the Bolt)")
+              + (link.includes("2.") ? " (" + link + ": use USB 3 for 30 fps)" : "");
+          } else if (r.status === 503) {
+            const info = await r.json().catch(() => ({}));
+            if (statusEl) statusEl.textContent = "unavailable: " + (info.error || "no camera");
+            pause = 1500;
+          } else if (r.status === 404) {
+            if (statusEl) statusEl.textContent = "the server needs a restart for this option";
+            pause = 3000;
+          }
+        } catch (error) {
+          pause = 1000;
+        }
+        await wait(pause);
+      }
+      cloudSeq = 0;
     }
 
     /*
@@ -1144,7 +1551,18 @@
       document.addEventListener("click", () => { for (const m of menus) { m.pop.hidden = true; m.button.setAttribute("aria-expanded", "false"); } });
 
       const notes = [...panel.querySelectorAll(".anaNote")], groups = panel.querySelector("#anaGroups");
-      addStrip(drrFigure, [row("anaDrrBlend")]);
+      addStrip(drrFigure, [row("anaDrrBlend"), row("anaZoomTrack")]);
+      document.querySelector("#anaZoomTrack").addEventListener("change", (e) => {
+        imgView.tracked = e.target.checked; imgView.box = null; imgView.panX = 0; imgView.panY = 0;
+        dropImagingReferences();
+      });
+      for (const figure of [drrFigure, ctFigure]) {
+        const button = document.createElement("button");
+        button.type = "button"; button.className = "viewMaxButton"; button.textContent = "\u2922";
+        button.title = "Maximise: swap this picture with the 3-D view"; button.setAttribute("aria-label", button.title);
+        button.addEventListener("click", (e) => { e.stopPropagation(); toggleMaximise(figure); });
+        figure.append(button);
+      }
       addMenu(drrFigure, "DRR options", [row("anaDrrSource")], "right");
       addStrip(ctFigure, [row("anaPet"), row("anaCtOffset")]);
       addMenu(ctFigure, "CT options", [row("anaSubject"), row("anaCtSource"), row("anaCtWindow"), row("anaCtBody")], "right");
@@ -1154,7 +1572,7 @@
         window.location.search = q.toString();
       });
       addMenu(document.getElementById("mesh"), "3-D view and anatomy", [
-        row("anaEnable"), row("anaSkeleton"), row("anaSkin"), row("anaOpacity"), row("anaXray"), row("anaCt"),
+        row("anaEnable"), row("anaSkeleton"), row("anaSkin"), row("anaOpacity"), row("anaCloud"), row("anaCloudPerson"), row("anaFuse"), row("anaXray"), row("anaCt"),
         row("anaJaw"), row("anaJoints"), row("anaScale"), row("anaPredict"), notes[0], groups, notes[1],
       ], "left");
       panel.style.display = "none";
@@ -1169,6 +1587,8 @@
     let mediaStream = null;
     let streamSocket = null;
     let pendingMeshMetadata = null;
+    let pendingFitMetadata = null;
+    let lastModelInferenceMs = 0;
     let websocketRequestStartMs = 0;
     let meshFramed = false;
     let latestVertices = null;
@@ -1304,7 +1724,9 @@
         anatomyTick();
         controls.update();
         xrayDraw();
+        cloudPreRender();
         renderer.render(scene, camera);
+        miniMeshDraw();
       }
 
       animate();
@@ -1791,6 +2213,7 @@
       referenceMesh = new THREE.Mesh(geometry, material);
 
       referenceMesh.rotation.copy(bodyMesh.rotation);
+      referenceMesh.scale.copy(bodyMesh.scale);
       referenceMesh.position.copy(bodyMesh.position);
       referenceMesh.renderOrder = 2;
 
@@ -2526,14 +2949,15 @@
       const timestampSeconds =
         performance.now() / 1000;
 
+      // with depth fusion the body's true distance is depthScale times the estimate, and so are its shifts
       const rawLatMm =
-        (latestPredCamT[0] - referencePredCamT[0]) * 1000;
+        (latestPredCamT[0] - referencePredCamT[0]) * 1000 * depthScale;
 
       const rawLngMm =
-        (latestPredCamT[1] - referencePredCamT[1]) * 1000;
+        (latestPredCamT[1] - referencePredCamT[1]) * 1000 * depthScale;
 
       const rawVrtMm =
-        (latestPredCamT[2] - referencePredCamT[2]) * 1000;
+        (latestPredCamT[2] - referencePredCamT[2]) * 1000 * depthScale;
 
       const latMm =
         trackingFilters.lat.filter(
@@ -2754,10 +3178,12 @@
         Number.isFinite(predCamT[1]) &&
         Number.isFinite(predCamT[2])
       ) {
+        // depthScale: 1, or the measured scale about the camera when depth fusion is on (bigger and farther together)
+        bodyMesh.scale.setScalar(depthScale);
         bodyMesh.position.set(
-          predCamT[0],
-          -predCamT[1],
-          -predCamT[2]
+          depthScale * predCamT[0],
+          -depthScale * predCamT[1],
+          -depthScale * predCamT[2]
         );
       }
 
@@ -3042,6 +3468,7 @@
             "set_intrinsics_mode",
             intrinsicsModeSelect.value
           );
+          sendDepthConfig();
 
           resolve();
         };
@@ -3059,6 +3486,11 @@
         streamSocket.onmessage = event => {
           if (typeof event.data === "string") {
             const metadata = JSON.parse(event.data);
+
+            if (metadata.fitted) {                 // a mesh fitted to the depth is coming: its data is the next message
+              pendingFitMetadata = metadata;
+              return;
+            }
 
             if (metadata.error) {
               uploadBusy = false;
@@ -3104,7 +3536,27 @@
             }
 
             updateCalibrationStatus(metadata);
+            handleDepthInfo(metadata.depth);
+            if (metadata.skip_mesh) {
+              // The model's own mesh is not sent while fitted meshes are: it is only the prior of the depth fit.
+              framesSent++;
+              recordLatency("encode", metadata.encode_ms);
+              recordLatency("queue", metadata.queue_wait_ms);
+              recordLatency("decode", metadata.decode_ms);
+              recordLatency("inference", metadata.inference_ms);
+              lastModelInferenceMs = metadata.inference_ms;
+              uploadBusy = false;
+              if (running) window.setTimeout(sendFrame, 0);
+              return;
+            }
             pendingMeshMetadata = metadata;
+            return;
+          }
+
+          if (pendingFitMetadata) {
+            const fitMetadata = pendingFitMetadata;
+            pendingFitMetadata = null;
+            applyFittedMesh(fitMetadata, event.data);
             return;
           }
 
@@ -3613,14 +4065,16 @@
     }
 
     button.onclick = () => startSession("Camera", "webcam", async () => {
-      mediaStream =
-        await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
-          },
-          audio: false
-        });
+      // A Femto Bolt's colour camera is preferred when there is one: the depth point cloud is in its frame. (Camera names are
+      // only readable once the page has been allowed to use a camera, so the very first start may use the default one.)
+      const wanted = { width: { ideal: 1280 }, height: { ideal: 720 } };
+      try {
+        const bolt = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "videoinput" && /femto|orbbec/i.test(d.label));
+        if (bolt) wanted.deviceId = { exact: bolt.deviceId };
+      } catch (error) { /* default camera */ }
+      mediaStream = await navigator.mediaDevices.getUserMedia({ video: wanted, audio: false });
+      boltCamera = /femto|orbbec/i.test((mediaStream.getVideoTracks()[0] || {}).label || "")
+        || new URLSearchParams(window.location.search).get("bolt") === "1";      // ?bolt=1: for replaying a Bolt recording
 
       video.loop = false;
       video.srcObject = mediaStream;
@@ -5035,6 +5489,18 @@
   .viewStrip .anaRow { margin: 2px 0; white-space: nowrap; }
   .viewStrip .anaRow:has(input[type=range]) { flex: 1; min-width: 0; }
   .viewStrip output { min-width: 4.5em; text-align: right; color: #bbb; }
-  #secondaryView #imagingView figcaption { right: 36px; }
+  #secondaryView #imagingView figcaption { right: 64px; }
+  .viewMaxButton {
+    position: absolute; top: 4px; right: 34px; z-index: 6; width: 24px; height: 22px; padding: 0; font-size: 14px; line-height: 20px;
+    color: #e6e6e6; background: rgba(30, 30, 30, 0.8); border: 1px solid #666; border-radius: 3px; cursor: pointer;
+  }
+  .viewMaxButton:hover { background: #3a3a3a; }
+  /* a maximised picture covers the large frame on the right (placed by script on that frame's rectangle) */
+  #secondaryView #imagingView figure.maximised {
+    position: fixed; z-index: 40; margin: 0; max-width: none; aspect-ratio: auto; background: #0c0c0c;
+    border: 1px solid #555; box-sizing: border-box;
+  }
+  #secondaryView #imagingView figure.maximised canvas { border: 0; }
+  #secondaryView #imagingView figure.miniMesh { cursor: pointer; }
 </style>
 

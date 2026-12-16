@@ -385,7 +385,117 @@ These values are deployment observations, not guaranteed benchmarks.
 - Body-only mode avoids the two additional hand crops used by full mode.
 - The independent mesh can use a fixed center without temporal smoothing.
 
-## Femto Bolt depth fusion (experimental)
+## Femto Bolt in the page: point cloud and depth fusion
+
+With an Orbbec Femto Bolt attached, the 3-D view's gear menu has three options (point cloud, only the person, fit the mesh to the depth). Both need `pip install pyorbbecsdk2` (tested:
+wrapper 2.1.3, Bolt firmware 1.1.3, Windows) and the camera on a USB 3 port; without the SDK or the camera each option says why
+it is unavailable. The page asks for the Bolt's colour camera as its webcam when one is present.
+
+**Depth point cloud.** The server opens the Bolt's depth stream only (the browser keeps the colour camera) in the unbinned
+narrow mode, 640 x 576 at 30 fps, and serves the raw depth image at `GET /cloud` (uint16 mm). The calibration goes to the page
+once: for every depth pixel the direction it looks along (`/cloud/rays`, from the factory intrinsics and lens distortion,
+iterated to convergence; it matches the SDK's own point-cloud filter to a median 0.004 mm at 1.5 m), and the depth-to-colour
+extrinsics and colour intrinsics (`/cloud/calibration`). The graphics card then makes one point per depth pixel, 368,640 of
+them: the vertex shader reads the pixel's depth, puts the point along its ray, moves it into the colour camera's frame and
+finds where it lands in the colour picture; the fragment shader takes that pixel of the live video. Points outside the
+picture, and all points when the webcam is another camera, are coloured by distance. The server does no per-point work, so
+the cloud costs the model loop nothing; an earlier version that made and thinned the points in Python (30,000 points) was
+both coarser and slowed inference from about 120 to 210 ms. Capture runs only while an option is on (`depth/cloud.py`).
+
+**Fit the mesh to the depth (low latency)** (`depth/fit.py`, `depth/tracker.py`). On by default when the page's webcam is the
+Bolt. The mesh shown is no longer the RGB model's: it is the model's newest mesh fitted to the newest depth frame, so it sits on
+the measured surface and is as old as the depth frame, not as old as the picture.
+
+Why: the model's mesh has the right outline in the picture but a guessed distance (in the recordings below it is 130-155 mm
+behind the measured surface), and it reaches the screen 150-350 ms after the picture was taken, five to seven times a second,
+while the depth arrives thirty times a second. Shown together, the mesh trails the point cloud and floats behind it.
+
+The fit, per depth frame:
+
+1. **Placement, of the body as one.** One scale about the camera (a point slides along its ray, the outline does not move),
+   then rigid point-to-plane ICP for the whole body: one rotation and one translation. The rotation is pulled towards none,
+   so the depth turns the body only as far as it insists. The pose itself (how the head is turned, where the arms are) is
+   the RGB model's and is not touched.
+2. **Surface, the skin only.** What is left is shape (clothing, build, breathing). Each visible vertex's remaining error
+   along its ray is spread over the mesh by a few rounds of smoothing; it fades into what the camera cannot see. The page
+   draws the skin with these offsets and builds the skeleton on the placed mesh without them.
+
+An earlier version fitted the 19 body parts separately (their own distances and rigid motions, joined at seams). It fitted a
+little closer on recordings and was not robust live: a depth image does not hold a head against turning (it is nearly a
+ball), so the head was rotated by noise, and a correction worked out for one pose was applied to the next. The skull turned
+non-anatomically when the neck twisted. It is still in `BodyFit.fit(articulated=True)` for experiments; the page does not use
+it. The depth is read as the camera delivers it: a vertex is taken into the depth camera's frame and through its lens model to
+a pixel, and compared with the 3-D point that pixel measures. Pixels on a depth edge are not used.
+
+Over time (`LiveFit`): each frame's fit starts from the previous frame's placement and takes one step. A step that
+would move what the camera sees by less than 0.8 mm is not taken (point-to-plane ICP otherwise creeps along surfaces for
+ever, which shows as shimmer and as skin sliding over the anatomy). The surface offsets are averaged with the previous
+frame's, and start afresh when the model delivers a new mesh. The model's own mesh is not sent while fitted meshes flow.
+When a frame cannot be fitted (the body left the depth image, or came nearer than the depth mode's half metre), the last
+placement that fitted stands in for up to 45 frames, so the mesh does not jump back to the model's own, wrong, distance.
+
+**Where this should go for clinical use** is worked out on simulated data in [docs/DEPTH_STUDY.md](docs/DEPTH_STUDY.md): the
+mesh, however it is fitted, is right to a few millimetres (limited by the model's shape); a region's shift from its reference
+should be measured by registering the region's live depth onto its reference depth surface, with the mesh only selecting the
+pixels and giving the first guess (0.2 mm median at 1.5 m in simulation). That is not built yet.
+
+Two delays are on screen, and the status line shows both: WHERE the body is and its surface come from the depth frame
+(tens of milliseconds); HOW IT IS POSED comes from the picture the model last worked on (about 300 ms). A head turn
+therefore still reaches the skeleton late, while a move of the whole body does not.
+
+**Measured** (`tools/evaluate_fit.py`, `tools/replay_stream.py`, `tests/test_fit.py`), on three recordings of one person
+seated 55 cm from the camera (360 frames; head, shoulders, upper arms in view) and on a synthetic body with known truth:
+
+| Held-out vertices, error along the ray (mm) | median | 90th pct |
+|---|---|---|
+| mesh from the picture alone | 125-144 | 174-185 |
+| one scale about the camera | 7.4-8.4 | 25-28 |
+| placed as one body (scale, rotation, translation) | 7.1-7.4 | 26-32 |
+| + surface | **0.9** | 5.6-7.1 |
+| (per part, not used: + surface) | 0.9 | 4.5-5.3 |
+
+- Held-out: the fit sees a random 70% of the vertices and the error is measured on the other 30%. After the surface stage 72-73% of
+  them are within 2 mm of the measured surface and 86-89% within 5 mm. The tail is the upper arms and the lower edge of the
+  picture, where the measured surface is the shirt, in front of the body.
+- Synthetic truth (a body 12% nearer than the model thought, leaning 6 degrees): along the ray the fit ends under 1 mm; in 3-D
+  the visible vertices are a median 3.6 mm from the true ones (90% within 10.7 mm) and the hidden ones 10.6 mm. So the
+  SURFACE is matched to under a millimetre; WHICH skin point is where is known to a few millimetres, because a depth image
+  does not hold a smooth surface against sliding along itself.
+- Stability: on an unchanged frame the fit stops moving entirely. With 1 mm of depth noise per pixel on a still body, a
+  vertex changes by a median 0.24 mm between frames and the fitted surface is a median 0.39 mm from the true one.
+- Speed: 18 ms a fit on a still body and 24 ms on a moving one when tracking (56 ms from scratch), measured alone. Beside
+  the model loop, which competes for the processor, 33 ms. The fit runs in a process of its own (`depth/fitproc.py`); the
+  model loop got faster for it (92 ms inference, 114-117 ms when the fit shared its process).
+- Latency, replaying a recording through the server (the depth frames served as if live, thirty a second): 30 fitted meshes
+  a second, 27 ms a fit; the depth frame is a median 30 ms old (95th percentile 57 ms) when its fitted mesh reaches the
+  client. In a headless browser on the same computer the page reported 72-80 ms from depth frame to screen, and the pose
+  288-344 ms after its picture. Not included, because it
+  cannot be measured from here: the time from the scene to the depth frame arriving at the computer (exposure, read-out,
+  USB; about one frame, 33 ms, is typical for such cameras). **Not yet run against the live camera**: it was unplugged
+  before this path was written.
+- That replay cannot show live accuracy: its pictures and depth frames run on separate clocks, so the model mesh and the
+  depth often belong to different moments. The accuracy figures are the paired, offline ones above.
+
+Limits, plainly:
+- The surface it matches is whatever the depth camera sees. Through clothing that is cloth, not skin.
+- Sub-millimetre is the distance to the measured surface. It is not a claim about the anatomy inside: bones follow the body
+  parts' transforms, and a part's position along the surface is only known to a few millimetres (above).
+- All recordings are one seated person at 55 cm, which is the near limit of the depth mode (0.5 m). Standing, full body,
+  arms reaching towards the camera, and fast motion are untested.
+- When the model delivers a new mesh, parts the depth camera cannot see can jump by the model's own frame-to-frame noise.
+
+To reproduce: record with the page streaming (`GET /record?frames=150&name=NAME`, saved to `../recordings/`), then
+`python tools/evaluate_fit.py mhr_model.pt ../recordings/NAME.npz` and `python tools/fit_figure.py mhr_model.pt
+../recordings/NAME.npz out.png`. To run the server path without the camera: `set CLOUD_REPLAY=..\recordings\NAME.npz`,
+`set PORT=8098`, `run_local.cmd`, then `python tools/replay_stream.py ../recordings/NAME.npz`; the page can be pointed at it
+with `http://127.0.0.1:8098/?bolt=1`.
+
+**Point cloud: only the person.** A point is kept if it lies on the body mesh as the colour camera sees it: the mesh's depth
+is drawn from that camera into a small target and the cloud's shader looks each point up there, with a margin of 5% of the
+picture's width round the outline (hair, loose clothing, hands) and a band of 15 cm in depth with the fit on (35% of the
+distance without it, since the mesh's distance is then only an estimate).
+
+## Femto Bolt depth fusion with ICP (experimental, older, not used by the page)
 
 The RGB-only mesh has an ambiguous overall scale/depth (`pred_cam_t`). An Orbbec Femto Bolt
 supplies metric depth, so the server can fix that ambiguity and refine the pose of the mesh.
@@ -592,6 +702,17 @@ The panel under the video shows the imaging views (DRR X-ray and CT slice). Cont
 view (DRR, CT, 3-D) has a gear in its corner that opens its options, and the controls used all the time sit in a strip along
 the bottom of the picture (DRR: CT-to-bones blend; CT: PET and slice position). The left column holds only the reference panel,
 with its regions and tolerances folded away. "Show parameters" and "Show latency" are in the top bar.
+
+**Maximise.** The button next to each picture's gear swaps that picture with the large 3-D frame on the right; the 3-D view
+becomes a live miniature in its place (click it, or the button again, to swap back). The DRR can still be turned by dragging
+while it is large.
+
+**Zoom, linked.** The DRR and the CT slice always show the same part of the body at the same size. The mouse wheel zooms
+either picture (1x to 8x); dragging the CT, or shift-dragging the DRR, moves the zoomed picture; a double-click returns to
+the whole picture. "Zoom to region" (DRR strip) centres and sizes both pictures on the regions ticked under "Regions and
+tolerances" in the reference panel and follows the body; while a reference is held it stops following, so the green/magenta
+comparison is of one fixed place. Changing the view drops a held imaging reference. The regions are the reference panel's own
+(bands of the body's height), so on a seated person "pelvis" sits lower than the real pelvis.
 
 `run_local.cmd` starts the server on http://127.0.0.1:8097; run it in a terminal of your own so that it stays up.
 
