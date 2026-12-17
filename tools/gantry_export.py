@@ -5,7 +5,7 @@ through head and chest showing the live depth over the reference surface), and t
 shifts of each region against the reference). Written to a folder OUTSIDE the repository, because they are pictures of a
 person; the server reads it from GANTRY_WEB (default ../recordings/gantry/web).
 
-    python tools/gantry_export.py FOLDER OUT_DIR WEB_DIR [--frames 4380:5580:3] [--ref 4500:5004:3]
+    python tools/gantry_export.py FOLDER OUT_DIR WEB_DIR [--frames 4380:5580:3] [--ref 4500:5004:3] [--no-filter]
 """
 import json
 import os
@@ -39,9 +39,11 @@ def main():
     ang, src = frame_angles(out)
     lin = np.load(os.path.join(out, "linac_angle.npz"))["linac"] if src == "linac" else None
     rng = np.random.default_rng(0)
+    clean = "--no-filter" not in sys.argv
 
     def cloud(i, step):
-        P, (v, u) = rec.points(rec.depth(i), mask=~geo.fixed, step=step)
+        z = rec.depth(i)
+        P, (v, u) = rec.points(z, mask=~geo.fixed & rec.surface(z, clean), step=step)
         return cg.to_room(P, ang(i)), v, u
     # the reference: one surface per region from the reference sweep (4 mm cells), and its slices for the pictures
     acc = {k: [] for k in REGIONS}; sl_ref = {k: [] for k in SLICES}

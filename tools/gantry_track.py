@@ -67,7 +67,7 @@ def shift_of(R, t, c):
     return R @ c + t - c, float(np.degrees(np.linalg.norm(Rot.from_matrix(R).as_rotvec())))
 
 
-def run(rec, out_dir, ref_frames, live_frames, step=2, n_live=4000, angles="best"):
+def run(rec, out_dir, ref_frames, live_frames, step=2, n_live=4000, angles="best", clean=True):
     from gantry_cube import CubeGantry, frame_angles
     from gantry_geometry import GantryGeometry
     geo = GantryGeometry(os.path.join(out_dir, "geometry.npz")); cg = CubeGantry(os.path.join(out_dir, "cube_geometry.npz"))
@@ -77,7 +77,8 @@ def run(rec, out_dir, ref_frames, live_frames, step=2, n_live=4000, angles="best
 
     def cloud(i):
         th = ang(i)
-        P, _ = rec.points(rec.depth(i), mask=~geo.fixed, step=step)
+        z = rec.depth(i)
+        P, _ = rec.points(z, mask=~geo.fixed & rec.surface(z, clean), step=step)
         return cg.to_room(P, th), th
 
     def cut(X, box):
@@ -143,6 +144,7 @@ def run(rec, out_dir, ref_frames, live_frames, step=2, n_live=4000, angles="best
                 "apparent_turn_deg_median": round(float(np.median(a)), 2),
                 "known_motion_error_mm_median": round(float(np.nanmedian(e)), 2), "known_motion_error_mm_p95": round(float(np.nanpercentile(e, 95)), 2)}
     summary["gantry_angle_from"] = src
+    summary["edge_and_tilt_filter"] = bool(clean)
     json.dump({"regions_room_mm": REGIONS, "known_motion": {"shift_mm": test[1].tolist(), "turn_deg": [0.0, 1.0, 0.5]}, "summary": summary, "frames": rows},
               open(os.path.join(out_dir, "track_%s.json" % src), "w"), indent=1)
     print(json.dumps(summary, indent=1))
@@ -152,4 +154,5 @@ def run(rec, out_dir, ref_frames, live_frames, step=2, n_live=4000, angles="best
 if __name__ == "__main__":
     arg = lambda k, d=None: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
     rec = GantryRecording(sys.argv[1])
-    run(rec, sys.argv[2], parse_frames(arg("--ref", "4500:5004:3"), rec.n), parse_frames(arg("--live", "5010:5508:12"), rec.n), angles=arg("--angles", "best"))
+    run(rec, sys.argv[2], parse_frames(arg("--ref", "4500:5004:3"), rec.n), parse_frames(arg("--live", "5010:5508:12"), rec.n), angles=arg("--angles", "best"),
+        clean="--no-filter" not in sys.argv)

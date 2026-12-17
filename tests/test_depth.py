@@ -2,7 +2,7 @@ import numpy as np
 from depth.synth import make_K, phantom_torso, render_depth, vertex_normals
 from depth.anchor import visible_vertices, depth_anchor
 from depth.icp import projective_icp, roi_icp_cloud
-from depth.preprocess import reject_flying, remove_support_plane
+from depth.preprocess import reject_flying, remove_support_plane, surface_mask
 
 HW = (240, 320)
 K = make_K(HW[1], HW[0], 70)
@@ -87,3 +87,45 @@ def test_fusion_end_to_end():
     # coordinate helper round-trips the documented convention
     m = mhr_to_camera_mm(np.array([[0.0, 0.1, 0.0]]), np.array([0.0, 0.0, -2.0]))
     assert np.allclose(m, [[0, -100.0, 2000.0]])
+
+
+def tilted_plane(deg, axis, z0=770.0, hw=(720, 1280), K=np.array([[753.0, 0, 632], [0, 753.0, 387], [0, 0, 1]])):
+    """Depth picture of a plane through (0, 0, z0), turned deg about the picture's x or y axis; and each pixel's true tilt."""
+    a = np.radians(deg)
+    n = np.array([np.sin(a), 0, -np.cos(a)]) if axis == "y" else np.array([0, np.sin(a), -np.cos(a)])
+    v, u = np.mgrid[0:hw[0], 0:hw[1]]
+    ray = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(hw)], -1)
+    c = ray @ n
+    z = n[2] * z0 / np.where(np.abs(c) < 1e-6, 1e-6, c)
+    tilt = np.degrees(np.arccos(np.clip(np.abs(c) / np.linalg.norm(ray, axis=-1), 0, 1)))
+    ok = (c < 0) & (z > 300) & (z < 2500)
+    return np.where(ok, np.round(z), 0).astype(np.uint16), tilt, ok, K
+
+
+def test_surface_mask_follows_true_tilt_anywhere_in_the_picture():
+    import cv2
+    for axis in "xy":
+        for deg in (0, 30, 50, 65, 75):
+            z, tilt, ok, K = tilted_plane(deg, axis)
+            keep = surface_mask(z, K)
+            inner = cv2.erode(ok.astype(np.uint8), np.ones((15, 15))) > 0
+            near = inner & (z < 1000)                              # whole-mm depth steps blur the slope farther off
+            assert keep[near & (tilt < 54)].mean() > 0.99 if (near & (tilt < 54)).sum() > 500 else True
+            assert keep[inner & (tilt > 66)].mean() < 0.02 if (inner & (tilt > 66)).sum() > 500 else True
+
+
+def test_surface_mask_drops_outlines_and_holes():
+    _, _, _, K = tilted_plane(0, "x")
+    z = np.full((720, 1280), 900, np.uint16)
+    z[200:400, 300:600] = 800                                      # a box in front
+    z[200:400, 598:602] = 850                                      # flying pixels beside it
+    z[500, 900] = 0                                                # one missing pixel
+    keep = surface_mask(z, K)
+    assert not keep[250:350, 596:604].any() and not keep[498:503, 898:903].any()
+    assert keep[250:350, 310:590].all() and keep[600:700, 100:1200].all()
+
+
+def test_surface_mask_keeps_a_distant_slope():
+    z, tilt, ok, K = tilted_plane(45, "y", z0=2000.0)
+    far = ok & (z > 1800) & (z < 2200)
+    assert surface_mask(z, K)[far].mean() > 0.95

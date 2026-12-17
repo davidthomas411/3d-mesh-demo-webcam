@@ -249,6 +249,30 @@ the chest's 95% is 3.4 mm instead of 2.4; `--angles planes`.)
   accurate it is. Against the fused reference the same test is off by 2.6 mm for the head and 0.4 mm for the chest:
   a head-sized region slides on a 4 mm fused surface. Regions need to be large and the fused surface finer.
 
+### Edge and tilt filter (`depth/preprocess.py`, `surface_mask`)
+
+Added December 17, 2026. `fuse`, `gantry_track.py` and `gantry_export.py` now leave out depth pixels that measure a surface
+badly: those on a depth edge (more than 12 mm of depth within 5 x 5 pixels at 0.77 m, or a missing neighbour) and those
+where the surface is tilted more than 60 degrees from the pixel's line of sight. On the head, such pixels read about 2-3 mm
+too far out, which no averaging removes. About 20% of the head's pixels go. 32 ms a frame at 1280 x 720. The tables above
+are without the filter; `--no-filter` reproduces them. Calibration (`calibrate`, `cube`) does not use it: it needs the floor and walls,
+which are seen at grazing angles.
+
+| | without | with |
+|---|---|---|
+| head, fused reference: known motion recovered to, median (95%) | 2.56 mm (6.14) | **0.27 mm (1.39)** |
+| head, matched reference | 0.08 (0.14) | 0.08 (0.13) |
+| chest, fused reference | 0.43 (1.72) | 0.29 (1.76) |
+| chest, matched reference | 0.03 (0.04) | 0.03 (0.06) |
+| depth against the cube's true faces, rms (95%) | 2.59 mm (5.24) | 2.10 mm (4.05) |
+
+- The filter fixes the head region sliding on the fused surface, the weak point noted above.
+- The apparent shifts of the person barely change (head 4.4 to 4.5 mm matched, 3.3 to 4.1 fused; chest 1.5 and 1.4 to 1.5),
+  so they were not caused by these pixels. With the fused reference the head now agrees better with the matched one.
+- The known-motion test re-uses a frame's own points: it shows the registration holds, not how accurate it is.
+- The cube's face-to-face bias stays (one face goes from -2.9 to -3.4 mm): that is the camera, and needs the depth error map.
+- The thresholds were set on this one recording.
+
 ### In the live page: mesh, point cloud, skeleton, CT (`tools/gantry_replay.py`)
 
 The live page runs on the recording as if it were the camera. `gantry_replay.py` writes the colour frames as a video

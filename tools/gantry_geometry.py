@@ -168,11 +168,11 @@ def calibrate(rec, out_dir, step=24, fine=6, floor=None):
     return info
 
 
-def fuse(rec, out_dir, name, frames, box, step=2, cube=False):
+def fuse(rec, out_dir, name, frames, box, step=2, cube=False, clean=True):
     """Every frame's points taken to the room frame; those inside box = (x0, x1, y0, y1, z0, z1) are kept, with their colours.
     Writes NAME.npz (X, C as BGR, T = gantry angle), NAME.ply and NAME.jpg (front, side and top views).
     cube=True: the camera's pose comes from the cube calibration (gantry_cube.py) at the depth-only angle, and the origin
-    is the cube's centre."""
+    is the cube's centre. clean: leave out pixels on depth edges and grazing surfaces (depth/preprocess.py surface_mask)."""
     import cv2
     geo = GantryGeometry(os.path.join(out_dir, "geometry.npz"))
     to_room = geo.to_room
@@ -188,7 +188,7 @@ def fuse(rec, out_dir, name, frames, box, step=2, cube=False):
         z, im = rec.depth(i), rec.color(i)
         if z is None or im is None:
             continue
-        P, (v, u) = rec.points(z, mask=~geo.fixed, step=step)
+        P, (v, u) = rec.points(z, mask=~geo.fixed & rec.surface(z, clean), step=step)
         X = to_room(P, i)
         m = (X[:, 0] > box[0]) & (X[:, 0] < box[1]) & (X[:, 1] > box[2]) & (X[:, 1] < box[3]) & (X[:, 2] > box[4]) & (X[:, 2] < box[5])
         pts.append(X[m].astype(np.float32)); cols.append(im[v[m], u[m]]); ths.append(np.full(int(m.sum()), geo.angle(i), np.float32))

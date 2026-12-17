@@ -15,7 +15,7 @@ Because the depth is aligned to the colour picture, a depth pixel (u, v) with va
     python tools/gantry_recording.py FOLDER sheet OUT.jpg [--n 24]
     python tools/gantry_recording.py FOLDER calibrate OUT_DIR [--floor K]     gantry angle and axis per frame, from the depth
     python tools/gantry_recording.py FOLDER cube OUT_DIR [--frames a:b:step] [--config aprilcube config.json]   calibrate from the cube
-    python tools/gantry_recording.py FOLDER fuse OUT_DIR NAME --frames a:b:step --box x0,x1,y0,y1,z0,z1 [--flat-above Z] [--cube]
+    python tools/gantry_recording.py FOLDER fuse OUT_DIR NAME --frames a:b:step --box x0,x1,y0,y1,z0,z1 [--flat-above Z] [--cube] [--no-filter]
     python tools/gantry_recording.py FOLDER pose OUT_DIR [--frames a:b:step] [--url ws://127.0.0.1:8098/stream]
 """
 import json
@@ -26,6 +26,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # depth/
 
 
 class GantryRecording:
@@ -60,6 +61,11 @@ class GantryRecording:
         """uint16 mm (720, 1280), 0 = nothing, aligned to the colour picture."""
         z = self._read(self._depth, "d", i)
         return None if z is None else z.reshape(z.shape[0], z.shape[1])
+
+    def surface(self, z, on=True):
+        """Pixels to trust as a surface (depth/preprocess.py surface_mask); on=False: every pixel with a depth."""
+        from depth.preprocess import surface_mask
+        return surface_mask(z, self.K) if on else z > 0
 
     def points(self, z, mask=None, step=1):
         """(n, 3) mm in the colour camera's frame, and their pixel coordinates (v, u)."""
@@ -217,7 +223,7 @@ def main():
         gg.calibrate(rec, sys.argv[3], floor=arg("--floor"))
     elif cmd == "fuse":
         import gantry_geometry as gg
-        X, C, T = gg.fuse(rec, sys.argv[3], sys.argv[4], parse_frames(arg("--frames", "0::30"), rec.n), [float(x) for x in arg("--box").split(",")], int(arg("--step", 2)), cube="--cube" in sys.argv)
+        X, C, T = gg.fuse(rec, sys.argv[3], sys.argv[4], parse_frames(arg("--frames", "0::30"), rec.n), [float(x) for x in arg("--box").split(",")], int(arg("--step", 2)), cube="--cube" in sys.argv, clean="--no-filter" not in sys.argv)
         if "--flat-above" in sys.argv:                            # a cube: how flat are its faces once fused?
             m = X[:, 2] > float(arg("--flat-above"))
             print(json.dumps(gg.flatness(X[m].astype(np.float64), T[m]), indent=1))
